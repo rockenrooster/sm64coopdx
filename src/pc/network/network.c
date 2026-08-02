@@ -1,5 +1,6 @@
 #include "socket/socket.h"
 #include "coopnet/coopnet.h"
+#include "lan/lan_discovery.h"
 #include <stdio.h>
 #include "network.h"
 #include "object_fields.h"
@@ -439,6 +440,13 @@ void network_receive(u8 localIndex, void* addr, u8* data, u16 dataLength) {
 
     network_remember_debug_packet(p.buffer[0], false);
 
+    // Discovery probes arrive from unknown senders (not registered players).
+    // Answer them directly and skip normal packet processing.
+    if (localIndex == UNKNOWN_LOCAL_INDEX && p.buffer[0] == PACKET_LAN_DISCOVER) {
+        lan_discovery_respond(p.addr);
+        return;
+    }
+
     // execute packet
     packet_receive(&p);
 }
@@ -566,6 +574,9 @@ void network_update(void) {
 
     network_rehost_update();
     network_reconnect_update();
+
+    // drive the LAN discovery scan (no-op when not scanning)
+    lan_discovery_scan_update();
 
 #ifdef COOPNET
     network_update_coopnet();

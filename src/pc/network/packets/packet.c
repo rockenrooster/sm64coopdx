@@ -93,6 +93,8 @@ void packet_process(struct Packet* p) {
         case PACKET_KICK:                    network_receive_kick(p);                    break;
         case PACKET_COMMAND:                 network_receive_chat_command(p);            break;
         case PACKET_MODERATOR:               network_receive_moderator(p);               break;
+        case PACKET_LAN_DISCOVER:          break; // handled in network_receive
+        case PACKET_LAN_DISCOVER_RESPONSE: break; // handled in lan_discovery.c
         case PACKET_KEEP_ALIVE:              network_receive_keep_alive(p);              break;
         case PACKET_LEAVING:                 network_receive_leaving(p);                 break;
         case PACKET_SAVE_FILE:               network_receive_save_file(p);               break;
