@@ -108,3 +108,7 @@ platform/app/.cxx
 platform/app/src/main/assets
 platform/app/build/
 platform/app/debug/
+
+# Build artifacts (keep these out of git history - they're large/regenerable)
+*.apk
+sm64coopdx-debug.apk

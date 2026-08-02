@@ -176,8 +176,7 @@ def main():
         if mio0 == "@sound":
             rom = roms[lang]
             args = [
-                "python3",
-                "tools/disassemble_sound.py",
+                sys.executable,`n            "tools/disassemble_sound.py",
                 "baserom." + lang + ".z64",
             ]
             def append_args(key):

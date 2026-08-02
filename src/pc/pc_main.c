@@ -531,6 +531,18 @@ int main(int argc, char *argv[]) {
     // handle terminal arguments
     if (!parse_cli_opts(argc, argv)) { return 0; }
 
+#ifdef TARGET_ANDROID
+    // On Android, always skip the main menu and host immediately, as if the user
+    // had tapped Host > Host. This reuses the existing --server auto-host path
+    // below (pc_main.c network init), which honors the saved host port and the
+    // single-player socket server. Override here only if the user didn't pass an
+    // explicit network mode via CLI args (e.g. for development/testing).
+    if (gCLIOpts.network == NT_NONE && !gCLIOpts.coopnet) {
+        gCLIOpts.network = NT_SERVER;
+        gCLIOpts.networkPort = configHostPort;
+    }
+#endif
+
 #ifdef _WIN32
     // handle Windows console
     if (gCLIOpts.console || gCLIOpts.headless) {
