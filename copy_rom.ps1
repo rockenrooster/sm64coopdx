@@ -1,0 +1,1 @@
+adb push '.\Super Mario 64 (USA).z64' /sdcard/Download/
