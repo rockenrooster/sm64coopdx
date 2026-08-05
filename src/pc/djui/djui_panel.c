@@ -22,6 +22,11 @@ bool djui_panel_is_active(void) {
     return (sPanelList != NULL);
 }
 
+struct DjuiThreePanel* djui_panel_get_active(void) {
+    if (sPanelList == NULL) { return NULL; }
+    return (struct DjuiThreePanel*)sPanelList->base;
+}
+
 static struct DjuiBase* djui_panel_find_first_interactable(struct DjuiBaseChild* child) {
     while (child) {
         if (child->base->interactable && child->base->interactable->enabled) {

@@ -17,6 +17,7 @@ struct DjuiPanel {
 extern bool gDjuiPanelDisableBack;
 
 bool djui_panel_is_active(void);
+struct DjuiThreePanel* djui_panel_get_active(void);
 struct DjuiPanel* djui_panel_add(struct DjuiBase* caller, struct DjuiThreePanel* threePanel, struct DjuiBase* defaultElementBase);
 void djui_panel_back(void);
 void djui_panel_update(void);

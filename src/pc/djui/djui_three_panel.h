@@ -8,7 +8,14 @@ struct DjuiThreePanel {
     struct DjuiScreenValue minFooterSize;
     bool temporary;
     bool (*on_back)(struct DjuiBase*);
+    bool scrollable;
+    f32 scrollY;
+    f32 scrollMax;
+    f32 scrollNudgeUntil; // skip the keep-in-view nudge while the user is actively scrolling
 };
+
+bool djui_three_panel_scroll(struct DjuiThreePanel* threePanel, float amount);
+struct DjuiThreePanel* djui_three_panel_get_from_base(struct DjuiBase* base);
 
 struct DjuiBase* djui_three_panel_get_header(struct DjuiThreePanel* threePanel);
 struct DjuiBase* djui_three_panel_get_body(struct DjuiThreePanel* threePanel);

@@ -541,6 +541,10 @@ int main(int argc, char *argv[]) {
         gCLIOpts.network = NT_SERVER;
         gCLIOpts.networkPort = configHostPort;
     }
+    // Skip the Peach/Lakitu intro cutscenes by default (it just slows down
+    // getting into the game on mobile). gServerSettings.skipIntro is derived
+    // from gCLIOpts.skipIntro during network init (network.c).
+    gCLIOpts.skipIntro = true;
 #endif
 
 #ifdef _WIN32
@@ -566,6 +570,14 @@ int main(int argc, char *argv[]) {
 #endif
 
     configfile_load();
+
+#ifdef TARGET_ANDROID
+    // TEMPORARY: force-enable diagnostic logging AFTER config load (which would
+    // otherwise overwrite these from the config file's defaults). Needed to
+    // debug LAN discovery via logcat.
+    configDebugInfo = true;
+    configDebugError = true;
+#endif
 
     legacy_folder_handler();
 

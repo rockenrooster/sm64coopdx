@@ -64,6 +64,7 @@ void djui_interactable_on_key_up(int scancode);
 void djui_interactable_on_text_input(char *text);
 void djui_interactable_on_text_editing(char* text, int cursorPos);
 void djui_interactable_on_scroll(float x, float y);
+void djui_interactable_suppress_next_click(void);
 
 void djui_interactable_update(void);
 

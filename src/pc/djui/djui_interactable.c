@@ -26,6 +26,10 @@ static bool sIgnoreInteractableUntilCursorReleased = false;
 static bool sIgnoreAllInputsWhenBinding = false;
 static int sPendingConsoleToggleScancode = -1;
 
+// Set when a touch drag scrolled a menu; the next click is swallowed so a
+// drag-scroll doesn't also activate whatever button the finger lifts over.
+static bool sSuppressNextClick = false;
+
 struct DjuiBase* gDjuiHovered = NULL;
 struct DjuiBase* gDjuiCursorDownOn = NULL;
 struct DjuiBase* gInteractableFocus = NULL;
@@ -76,6 +80,9 @@ static void djui_interactable_on_cursor_down_begin(struct DjuiBase* base, bool i
 
     gDjuiCursorDownOn = base;
 
+    // a fresh press is never suppressed by a stale flag from a previous gesture
+    sSuppressNextClick = false;
+
     djui_interactable_update_style(base);
     CALL_CALLBACK_PARAM(on_cursor_down_begin, inputCursor);
 }
@@ -98,9 +105,10 @@ static void djui_interactable_on_cursor_down_end(struct DjuiBase* base) {
     djui_interactable_update_style(base);
     CALL_CALLBACK(on_cursor_down_end);
 
-    if (djui_cursor_inside_base(base)) {
+    if (!sSuppressNextClick && djui_cursor_inside_base(base)) {
         djui_interactable_on_click(base);
     }
+    sSuppressNextClick = false;
 }
 
 static void djui_interactable_on_focus_begin(struct DjuiBase* base) {
@@ -353,10 +361,21 @@ void djui_interactable_on_text_editing(char* text, int cursorPos) {
 }
 
 void djui_interactable_on_scroll(float x, float y) {
-    if (gInteractableFocus == NULL) { return; }
-    if (gInteractableFocus->interactable == NULL) { return; }
-    if (gInteractableFocus->interactable->on_scroll == NULL) { return; }
-    gInteractableFocus->interactable->on_scroll(gInteractableFocus, x, y);
+    // let the focused interactable handle scrolling itself if it wants to
+    if (gInteractableFocus != NULL && gInteractableFocus->interactable != NULL
+        && gInteractableFocus->interactable->on_scroll != NULL) {
+        gInteractableFocus->interactable->on_scroll(gInteractableFocus, x, y);
+        return;
+    }
+
+    // fallback: scroll the active menu panel (wheel over a menu scrolls it)
+    struct DjuiThreePanel* panel = NULL;
+    struct DjuiBase* base = (gInteractableFocus != NULL) ? gInteractableFocus : gDjuiHovered;
+    if (base != NULL) { panel = djui_three_panel_get_from_base(base); }
+    if (panel == NULL) { panel = djui_panel_get_active(); }
+    if (panel != NULL) {
+        djui_three_panel_scroll(panel, -y * 30.0f);
+    }
 }
 
 void djui_interactable_update_pad(void) {
@@ -418,6 +437,10 @@ void djui_interactable_update_pad(void) {
     }
 
     lastPadHoldDirection = padHoldDirection;
+}
+
+void djui_interactable_suppress_next_click(void) {
+    sSuppressNextClick = true;
 }
 
 void djui_interactable_update(void) {
