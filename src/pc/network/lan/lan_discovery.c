@@ -12,6 +12,7 @@
   #include <winsock2.h>
   #include <ws2tcpip.h>
   #include <iphlpapi.h>
+  #include <wchar.h>
   #pragma comment(lib, "iphlpapi.lib")
 #else
   #include <sys/types.h>
@@ -27,9 +28,10 @@
 // ---- Server side: reply to a discovery probe --------------------------------
 
 void lan_discovery_respond(void* addr) {
-    if (addr == NULL) { return; }
+    LOG_INFO("LAN discover: server got probe, responding");
+    if (addr == NULL) { LOG_ERROR("LAN discover: null addr"); return; }
     // Only a server should answer.
-    if (gNetworkType != NT_SERVER) { return; }
+    if (gNetworkType != NT_SERVER) { LOG_ERROR("LAN discover: not a server (%d)", gNetworkType); return; }
 
     struct Packet p = { 0 };
     packet_init(&p, PACKET_LAN_DISCOVER_RESPONSE, false, PLMT_NONE);
@@ -64,7 +66,10 @@ void lan_discovery_respond(void* addr) {
     u32 len = 0;
     packet_compress(&p, &buffer, &len);
     if (buffer && len > 0) {
-        gNetworkSystem->send(0, p.addr, buffer, len);
+        int rc = gNetworkSystem->send(0, p.addr, buffer, len);
+        LOG_INFO("LAN discover: server reply send rc=%d", rc);
+    } else {
+        LOG_ERROR("LAN discover: failed to build reply");
     }
 }
 
@@ -75,43 +80,81 @@ static bool get_local_subnet(struct in_addr* outAddr, struct in_addr* outMask) {
     if (outAddr == NULL || outMask == NULL) { return false; }
 
 #if defined(_WIN32)
+    // GAA_FLAG_INCLUDE_GATEWAYS lets us read FirstGatewayAddress, so we can prefer
+    // the adapter that's actually connected to the LAN (the one with a default
+    // route). A multi-adapter PC (e.g. 10GbE + Hyper-V virtual switch + ICS) would
+    // otherwise scan whichever adapter GetAdaptersAddresses enumerates first, which
+    // is frequently the wrong subnet.
     ULONG bufLen = 15000;
     PIP_ADAPTER_ADDRESSES adapters = malloc(bufLen);
     if (adapters == NULL) { return false; }
-    DWORD rc = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_PREFIX, NULL, adapters, &bufLen);
+    ULONG flags = GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_GATEWAYS;
+    DWORD rc = GetAdaptersAddresses(AF_INET, flags, NULL, adapters, &bufLen);
     if (rc != ERROR_SUCCESS) { free(adapters); return false; }
+
+    bool found = false;
+    int bestScore = -1;
     for (PIP_ADAPTER_ADDRESSES a = adapters; a != NULL; a = a->Next) {
         if (a->OperStatus != IfOperStatusUp) { continue; }
         if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) { continue; }
+
+        // Score this adapter. The adapter with a default gateway is the one
+        // connected to the LAN the other devices are on; virtual adapters
+        // (Hyper-V, VMWare, ICS) usually have no gateway and should lose.
+        int score = 0;
+        if (a->FirstGatewayAddress != NULL) { score += 10; }
+        if (a->FriendlyName != NULL) {
+            // demote common virtual adapter names
+            if (wcsstr(a->FriendlyName, L"Hyper-V") || wcsstr(a->FriendlyName, L"Virtual")
+                || wcsstr(a->FriendlyName, L"VMware") || wcsstr(a->FriendlyName, L"Loopback")) {
+                score -= 5;
+            }
+        }
+
         for (PIP_ADAPTER_UNICAST_ADDRESS u = a->FirstUnicastAddress; u != NULL; u = u->Next) {
             struct sockaddr_in* sa = (struct sockaddr_in*)u->Address.lpSockaddr;
             if (sa->sin_family != AF_INET) { continue; }
-            *outAddr = sa->sin_addr;
             u8 prefix = u->OnLinkPrefixLength;
             if (prefix == 0 || prefix > 32) { continue; }
-            outMask->s_addr = htonl(prefix == 32 ? 0xFFFFFFFFu : ~((1U << (32 - prefix)) - 1));
-            free(adapters);
-            return true;
+            if (score > bestScore) {
+                bestScore = score;
+                *outAddr = sa->sin_addr;
+                outMask->s_addr = htonl(prefix == 32 ? 0xFFFFFFFFu : ~((1U << (32 - prefix)) - 1));
+                found = true;
+            }
         }
     }
     free(adapters);
-    return false;
+    return found;
 #else
     struct ifaddrs* ifap = NULL;
     if (getifaddrs(&ifap) != 0) { return false; }
     bool found = false;
-    for (struct ifaddrs* it = ifap; it != NULL && !found; it = it->ifa_next) {
+    int bestScore = -1;
+    for (struct ifaddrs* it = ifap; it != NULL; it = it->ifa_next) {
         if (it->ifa_addr == NULL) { continue; }
         if (it->ifa_addr->sa_family != AF_INET) { continue; }
         if (it->ifa_flags & IFF_LOOPBACK) { continue; }
         if ((it->ifa_flags & IFF_UP) == 0) { continue; }
+        if (it->ifa_netmask == NULL) { continue; } // bionic can omit netmasks
         struct sockaddr_in* sa = (struct sockaddr_in*)it->ifa_addr;
         struct sockaddr_in* mask = (struct sockaddr_in*)it->ifa_netmask;
         // skip link-local 169.254.x.x
         if ((sa->sin_addr.s_addr & htonl(0xFFFF0000)) == htonl(0xA9FE0000)) { continue; }
-        *outAddr = sa->sin_addr;
-        *outMask = mask->sin_addr;
-        found = true;
+        // Prefer Wi-Fi/Ethernet interfaces. On Android, getifaddrs() often lists
+        // the cellular interface (rmnet/ccmni/wwan/...) first; probing that subnet
+        // would never find the LAN the user is actually on.
+        int score = 0;
+        if (it->ifa_name != NULL) {
+            if (strstr(it->ifa_name, "wlan") || strstr(it->ifa_name, "wifi")
+                || strstr(it->ifa_name, "eth") || strstr(it->ifa_name, "en")) { score += 3; }
+        }
+        if (score > bestScore) {
+            bestScore = score;
+            *outAddr = sa->sin_addr;
+            *outMask = mask->sin_addr;
+            found = true;
+        }
     }
     freeifaddrs(ifap);
     return found;
@@ -165,6 +208,11 @@ bool lan_discovery_scan_start(void) {
         if (sOnFinish) { sOnFinish(); }
         return false;
     }
+    {
+        char ipStr[64] = { 0 };
+        inet_ntop(AF_INET, &localAddr, ipStr, sizeof(ipStr));
+        LOG_INFO("LAN discover: local subnet %s", ipStr);
+    }
 
     // Open a non-blocking UDP socket on an ephemeral port. socket_initialize()
     // gives an AF_INET6 SOCK_DGRAM; set it non-blocking explicitly to be safe.
@@ -197,6 +245,14 @@ bool lan_discovery_scan_start(void) {
     // Send the probe to every host address in the subnet (network+1 .. broadcast-1).
     u32 net = localAddr.s_addr & mask.s_addr;
     u32 broad = net | ~mask.s_addr;
+    u32 hostCount = ntohl(broad) - ntohl(net) - 1;
+    if (hostCount > 4096) { // a /20 or bigger would flood (e.g. 65k+ sendto calls)
+        LOG_ERROR("LAN discover: subnet too large (%u hosts), aborting scan", hostCount);
+        lan_discovery_scan_stop();
+        if (sOnFinish) { sOnFinish(); }
+        return false;
+    }
+    u32 probeCount = 0;
     for (u32 ip = ntohl(net) + 1; ip < ntohl(broad); ip++) {
         struct sockaddr_in6 dest = { 0 };
         dest.sin6_family = AF_INET6;
@@ -207,7 +263,9 @@ bool lan_discovery_scan_start(void) {
         u32 hip = htonl(ip);
         memcpy(&dest.sin6_addr.s6_addr[12], &hip, sizeof(u32));
         sendto(sScanSocket, (char*)compBuffer, compLen, 0, (struct sockaddr*)&dest, sizeof(dest));
+        probeCount++;
     }
+    LOG_INFO("LAN discover: sent %u probes", probeCount);
 
     sScanStartTime = clock_elapsed_f64();
     sScanning = true;
@@ -223,13 +281,24 @@ void lan_discovery_scan_update(void) {
         socklen_t fromLen = sizeof(sScanFrom);
         int rc = recvfrom(sScanSocket, (char*)data, PACKET_LENGTH, 0,
                           (struct sockaddr*)&sScanFrom, &fromLen);
-        if (rc <= 0) { break; } // EWOULDBLOCK or error: nothing more this frame
+        if (rc <= 0) {
+            if (rc < 0) { int e = SOCKET_LAST_ERROR; if (e != SOCKET_EWOULDBLOCK) { LOG_ERROR("LAN discover: recvfrom error %d", e); } }
+            break; // EWOULDBLOCK or error: nothing more this frame
+        }
         u16 dataLength = (u16)rc;
+        LOG_INFO("LAN discover: got response datagram, len=%u", dataLength);
 
         struct Packet p = { .cursor = 3, .addr = &sScanFrom, .dataLength = dataLength };
         if (!packet_decompress(&p, data, dataLength)) { continue; }
         if (!packet_check_hash(&p)) { continue; }
         if (p.buffer[0] != PACKET_LAN_DISCOVER_RESPONSE) { continue; }
+        // Defensive: the reply must at least hold the 4 scalar fields + hostname.
+        if (p.dataLength < 4 + LAN_DISCOVER_HOSTNAME_LEN) { continue; }
+        // Parse the fixed packet header (type + seq + flags + destination) so the
+        // cursor lands on the payload at offset 5. Previously the payload was read
+        // starting at offset 3 (the flags byte), so `version` never matched and
+        // every response was silently dropped.
+        packet_initial_read(&p);
 
         u8 version = 0, networkType = 0, playerCount = 0, maxPlayers = 0;
         char hostName[LAN_DISCOVER_HOSTNAME_LEN] = { 0 };
