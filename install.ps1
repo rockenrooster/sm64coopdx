@@ -1,136 +1,144 @@
-# install.ps1 - Install the built APK onto every connected adb device.
+# Install or update sm64coopdx (coop-deluxe SM64, upstream's own Android build) on every
+# connected adb device, in parallel, and push the base ROM to /sdcard/Download (where the
+# game's ROM picker finds it).
 #
-# Usage:
-#   .\install.ps1              # install sm64coopdx-debug.apk to all devices,
-#                              # then push the base ROM to each
-#   .\install.ps1 -Reinstall   # uninstall first, then install (clears old data)
-#   .\install.ps1 -SkipRom     # skip the ROM push (app only)
-#   .\install.ps1 -ApkPath C:\path\to\other.apk
+#   .\install.ps1                         # install/update the APK + push the ROM on all devices
+#   .\install.ps1 -Build                  # build the APK first (build.ps1)
+#   .\install.ps1 -SkipRom                # APK only (install-all's -NoData maps here)
+#   .\install.ps1 -Reinstall              # uninstall first (clears app data), then install
+#   .\install.ps1 -ApkPath C:\other.apk   # a different APK
+#   .\install.ps1 -Serial ZY22ABC         # only these devices
+#   .\install.ps1 -NoWait                 # skip devices another project has locked
 #
-# Requires exactly one connected device by default; with multiple devices it
-# installs to ALL of them. Exits non-zero if no devices are found or any
-# install fails.
-#
-# Tip: chain it after a build -
-#   .\build.ps1; .\install.ps1
-
+# Devices are shared with the other recomp projects: each one is locked through the shared
+# ..\recomp-kb\tools\adb-lock.ps1 for the whole job and released in `finally`. Updates keep app
+# data (adb install -r -d); -Reinstall wipes it.
 [CmdletBinding()]
 param(
-    [string]$ApkPath,
+    [switch]$Build,
     [switch]$Reinstall,
-    [switch]$SkipRom
+    [switch]$SkipRom,
+    [switch]$NoWait,
+    [int]$WaitMinutes = 30,
+    [string]$ApkPath,
+    [string[]]$Serial = @()
 )
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\recomp-kb\tools\adb-lock.ps1') -Project 'sm64coopdx'
 
-$ErrorActionPreference = 'Continue'
-$Root = $PSScriptRoot
-
-function Write-Step($m) { Write-Host "`n=== $m ===" -ForegroundColor Cyan }
-function Write-Ok($m)   { Write-Host "  [OK] $m" -ForegroundColor Green }
-function Write-Warn($m) { Write-Host "  [!]  $m" -ForegroundColor Yellow }
-function Die($m)        { Write-Host "  [X]  $m" -ForegroundColor Red; Write-Host "`nPress Enter to exit..." -ForegroundColor DarkGray; Read-Host; exit 1 }
-
-# --- Locate adb --------------------------------------------------------------------
-
+$Package = 'com.maniscat2.sm64coopdx'
 $adb = (Get-Command adb -ErrorAction SilentlyContinue).Source
 if (-not $adb) {
-    # Fall back to the SDK platform-tools location.
-    $sdk = $env:ANDROID_HOME; if (-not $sdk) { $sdk = $env:ANDROID_SDK_ROOT }
-    if (-not $sdk) { $sdk = "$env:LOCALAPPDATA\Android\Sdk" }
+    $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
     $candidate = Join-Path $sdk 'platform-tools\adb.exe'
     if (Test-Path $candidate) { $adb = $candidate }
 }
-if (-not $adb) { Die "adb not found. Install Android platform-tools or set ANDROID_HOME." }
-Write-Ok "adb: $adb"
+if (-not $adb) { throw 'adb not found. Install Android platform-tools or set ANDROID_HOME.' }
 
-# --- Resolve the APK ---------------------------------------------------------------
-
-if (-not $ApkPath) {
-    $ApkPath = Join-Path $Root 'sm64coopdx-debug.apk'
+if ($Build) {
+    & (Join-Path $PSScriptRoot 'build.ps1')
+    if ($LASTEXITCODE) { throw 'build.ps1 failed' }
 }
-# Resolve relative paths and ~ so adb gets a clean absolute Windows path.
+if (-not $ApkPath) { $ApkPath = Join-Path $PSScriptRoot 'sm64coopdx-debug.apk' }
 $ApkPath = $PSCmdlet.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ApkPath)
-if (-not (Test-Path $ApkPath)) { Die "APK not found: $ApkPath`n  Build it first with .\build.ps1" }
-$sizeMB = [math]::Round((Get-Item $ApkPath).Length / 1MB, 1)
-Write-Ok "APK: $ApkPath ($sizeMB MB)"
+if (-not (Test-Path $ApkPath)) { throw "APK not found: $ApkPath (build it first with .\build.ps1, or pass -ApkPath)" }
 
-# --- Resolve the ROM ---------------------------------------------------------------
-# After installing we push the base ROM to /sdcard/Download/ via copy_rom.ps1.
-# Resolve it up front so we can fail fast instead of after a successful install.
-$CopyRom = Join-Path $Root 'copy_rom.ps1'
-if (-not $SkipRom -and -not (Test-Path $CopyRom)) {
-    Die "copy_rom.ps1 not found at $CopyRom (expected next to install.ps1)."
+# copy_rom.ps1 pushes 'Super Mario 64 (USA).z64'; baserom.us.z64 is the same US ROM.
+$Rom = Join-Path $PSScriptRoot 'Super Mario 64 (USA).z64'
+if (-not (Test-Path $Rom)) { $Rom = Join-Path $PSScriptRoot 'baserom.us.z64' }
+if (-not $SkipRom -and -not (Test-Path $Rom)) { throw "base ROM not found: $Rom" }
+
+$devices = @(Get-AdbDevices -Serial $Serial -Adb $adb)  # -Serial by either name: adb's (ip:port on Wi-Fi) or the phone's own; a phone on USB and Wi-Fi counts once
+if (-not $devices.Count) { throw 'no adb devices connected (check "adb devices" and USB debugging)' }
+$romNote = if ($SkipRom) { 'no ROM' } else { "ROM $(Split-Path $Rom -Leaf)" }
+Write-Host ("APK {0:N1} MB, {1}; device(s): {2}" -f ((Get-Item $ApkPath).Length / 1MB), $romNote, ($devices -join ', '))
+
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ('sm64coopdx-install-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmp | Out-Null
+$script:Children = New-Object System.Collections.Generic.List[System.Diagnostics.Process]
+$held = New-Object System.Collections.Generic.List[string]
+$rows = @{}
+$sw = [Diagnostics.Stopwatch]::StartNew()
+
+function Invoke-AdbParallel([string[]]$Targets, [string]$Step, [scriptblock]$ArgsFor) {
+    $jobs = foreach ($d in $Targets) {
+        $safe = $d -replace '[^\w.-]', '_'
+        $out = Join-Path $tmp "$safe-$Step.out"
+        $err = Join-Path $tmp "$safe-$Step.err"
+        $p = Start-Process -FilePath $adb -ArgumentList (& $ArgsFor $d) -NoNewWindow -PassThru `
+            -RedirectStandardOutput $out -RedirectStandardError $err
+        $script:Children.Add($p)
+        [pscustomobject]@{ Device = $d; Process = $p; Out = $out; Err = $err }
+    }
+    foreach ($j in $jobs) { $j.Process.WaitForExit() }
+    $res = @{}
+    foreach ($j in $jobs) {
+        $text = @((Get-Content $j.Out -ErrorAction SilentlyContinue) + (Get-Content $j.Err -ErrorAction SilentlyContinue)) -join "`n"
+        $ok = $j.Process.ExitCode -eq 0 -and $text -notmatch 'Failure|failed|error:'
+        $last = ($text -split "`n" | Where-Object { $_ -match '\S' } | Select-Object -Last 1)
+        $res[$j.Device] = @($ok, $last, $text)
+    }
+    return $res
 }
 
-# The package name to (optionally) uninstall. Matches app/build.gradle applicationId.
-$Package = 'com.maniscat2.sm64coopdx'
-
-# --- Enumerate devices -------------------------------------------------------------
-
-Write-Step 'Connected devices'
-# Skip the header/list-footer lines adb prints.
-$devices = & $adb devices 2>$null | Select-String '\bdevice$' |
-    ForEach-Object { ($_ -split '\s+')[0] }
-if (-not $devices) { Die "No devices connected. Enable USB debugging and plug one in." }
-foreach ($d in $devices) { Write-Ok $d }
-Write-Host "  Found $($devices.Count) device(s)."
-
-# --- Install to each ---------------------------------------------------------------
-
-foreach ($serial in $devices) {
-    Write-Step "Installing to $serial"
-    $target = "-s $serial"
-
+function Invoke-DeviceJob([string[]]$Targets) {
     if ($Reinstall) {
-        Write-Host "  uninstalling $Package ..."
-        & $adb -s $serial uninstall $Package 2>$null | Out-Null
-        # ignore uninstall failure (package may not be installed yet)
-
-        # Give the package manager a moment to finalize the teardown before the
-        # next install - otherwise install -r can race the removal and fail
-        # transiently with INSTALL_FAILED_* (especially right after a reconnect).
-        Start-Sleep -Seconds 2
+        $null = Invoke-AdbParallel $Targets 'uninstall' { param($d) @('-s', $d, 'uninstall', $Package) }
+        Start-Sleep -Seconds 2   # let the package manager finish the teardown before install -r
     }
-
-    # -r replaces the existing app but KEEPS its data. Add -d to allow
-    # downgrade if you ever build with a lower versionCode. Capture adb's
-    # output so on failure we can show the real reason (e.g.
-    # INSTALL_FAILED_UPDATE_INCOMPATIBLE) instead of a bare "failed".
-    Write-Host "  installing ..."
-    $installOutput = & $adb -s $serial install -r -d "$ApkPath" 2>&1 | Out-String
-    Write-Host $installOutput.Trim()
-    if ($LASTEXITCODE -ne 0 -or $installOutput -notmatch '(?i)\bSuccess\b') {
-        Write-Warn "install failed on $serial (exit $LASTEXITCODE)."
-        Write-Warn "  the message above is adb's actual reason."
-        Write-Warn "  common fix: '.\install.ps1 -Reinstall' (uninstalls first, wipes app data),"
-        Write-Warn "  or manually: adb -s $serial uninstall $Package"
-        $failed = $true
-    } else {
-        Write-Ok "installed on $serial"
-
-        # Push the base ROM to the device. copy_rom.ps1 runs a bare 'adb push'
-        # (no -s), so set ANDROID_SERIAL to target this device when several are
-        # connected. Skip with -SkipRom if you don't need the ROM refreshed.
-        if (-not $SkipRom) {
-            Write-Host "  pushing ROM ..."
-            $oldSerial = $env:ANDROID_SERIAL
-            $env:ANDROID_SERIAL = $serial
-            try {
-                & $CopyRom
-                if ($LASTEXITCODE -ne 0) {
-                    Write-Warn "ROM copy reported a failure on $serial (exit $LASTEXITCODE)."
-                }
-            } finally {
-                $env:ANDROID_SERIAL = $oldSerial
-            }
+    $inst = Invoke-AdbParallel $Targets 'install' { param($d) @('-s', $d, 'install', '-r', '-d', "`"$ApkPath`"") }
+    foreach ($d in $Targets) {
+        $ok, $last, $text = $inst[$d]
+        if ($text -match 'INSTALL_FAILED_UPDATE_INCOMPATIBLE') {
+            $last = 'signature differs from the installed build: use -Reinstall (wipes app data) or sign with the same key'
+        }
+        $rows[$d] = [pscustomobject]@{ Device = $d; Install = $(if ($ok) { 'ok' } else { 'FAILED' }); Rom = '-'; Detail = $last }
+        $null = Update-AdbLock $d
+    }
+    $ready = @($Targets | Where-Object { $rows[$_].Install -eq 'ok' })
+    if (-not $SkipRom -and $ready.Count) {
+        $push = Invoke-AdbParallel $ready 'push-rom' { param($d) @('-s', $d, 'push', "`"$Rom`"", '/sdcard/Download/') }
+        foreach ($d in $ready) {
+            $ok, $last, $null = $push[$d]
+            $rows[$d].Rom = $(if ($ok) { 'pushed' } else { 'FAILED' })
+            if ($last) { $rows[$d].Detail = $last }
+            $null = Update-AdbLock $d
         }
     }
 }
 
-Write-Step 'Done'
-if ($failed) {
-    Die "One or more installs failed (see above)."
-} else {
-    Write-Host "All devices updated." -ForegroundColor Green
-    Write-Host "`nPress Enter to exit..." -ForegroundColor DarkGray
-    Read-Host
+try {
+    $pending = New-Object System.Collections.Generic.List[string]
+    foreach ($d in $devices) { $pending.Add($d) }
+    $deadline = [DateTime]::UtcNow.AddMinutes($WaitMinutes)
+    while ($pending.Count) {
+        $got = @()
+        foreach ($d in @($pending)) {
+            switch (Request-AdbLock $d) {
+                'Acquired' { $held.Add($d); $got += $d; $null = $pending.Remove($d) }
+                'Held' { $got += $d; $null = $pending.Remove($d) }
+            }
+        }
+        if ($got.Count) {
+            try { Invoke-DeviceJob $got }
+            finally { foreach ($d in $got) { if ($held.Contains($d)) { Unlock-AdbDevice $d; $null = $held.Remove($d) } } }
+        }
+        if (-not $pending.Count) { break }
+        if ($NoWait -or [DateTime]::UtcNow -gt $deadline) {
+            foreach ($d in $pending) {
+                $rows[$d] = [pscustomobject]@{ Device = $d; Install = 'skipped'; Rom = '-'; Detail = "locked by $(Get-AdbLockOwner $d)" }
+            }
+            break
+        }
+        foreach ($d in $pending) { Write-Host "    $d is locked by $(Get-AdbLockOwner $d); retrying in 15s" -ForegroundColor DarkYellow }
+        Start-Sleep -Seconds 15
+    }
+} finally {
+    foreach ($p in $script:Children) { if (-not $p.HasExited) { try { $p.Kill() } catch {} } }
+    foreach ($d in @($held)) { Unlock-AdbDevice $d }
+    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
+
+$rows.Values | Sort-Object Device | Format-Table -AutoSize
+Write-Host ("Done in {0:N1}s" -f $sw.Elapsed.TotalSeconds)
+if ($rows.Values | Where-Object { $_.Install -ne 'ok' -or ($_.Rom -eq 'FAILED') }) { exit 1 }

@@ -1,5 +1,5 @@
 -- name: Phone Perf Tour
--- description: Test only (phone-perf.ps1 -Tour): warps BOB, WF, JRB, LLL, CCM, THI, TTM, castle grounds, 31 s each.
+-- description: Test only (phone-perf.ps1 -Tour): warps BOB, WF, JRB, LLL, CCM, THI, TTM, castle grounds, 31 s each (the grounds twice as long), then again.
 
 local tour = {
     { LEVEL_BOB, 1, "BOB" }, { LEVEL_WF, 1, "WF" }, { LEVEL_JRB, 1, "JRB" }, { LEVEL_LLL, 1, "LLL" },
@@ -12,7 +12,7 @@ local PERIOD = 30 * 31
 hook_event(HOOK_UPDATE, function()
     t = t + 1
     if t % PERIOD == 0 then
-        idx = idx + 1
+        idx = idx % (#tour + 1) + 1 -- one period more in the last level, then from the top (long runs)
         local e = tour[idx]
         if e then
             print("perftour: " .. e[3])
