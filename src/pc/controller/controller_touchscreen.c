@@ -27,6 +27,7 @@
 #include "pc/djui/djui_panel_touch_controls_editor.h"
 #include "pc/djui/djui_console.h"
 #include "pc/network/network.h"
+#include "pc/utils/misc.h"
 
 #include "controller_api.h"
 #include "controller_touchscreen.h"
@@ -85,14 +86,27 @@ static struct ControlElement controlElements[TOUCH_COUNT] = {
 
 static u32 controlElementsLength = sizeof(controlElements)/sizeof(struct ControlElement);
 
-// Menu drag-to-scroll: a free finger (not on a control) that drags vertically
-// while a DJUI menu is open scrolls the active panel.
-static SDL_TouchID sMenuScrollTouchId = 0;
-static f32 sMenuScrollStartY = 0;
-static f32 sMenuScrollLastY = 0;
-static f32 sMenuScrollAccum = 0;
-static bool sMenuScrollActive = false;
-static bool sMenuScrolled = false;
+// the one finger currently forwarded to DJUI (menus, text boxes), 0 if none
+static SDL_TouchID sDjuiTouchID = 0;
+static f32 sDjuiTouchLastEvent = 0;
+
+static bool touch_is_claimed(SDL_TouchID touchID) {
+    for (u32 i = 0; i < controlElementsLength; i++) {
+        if (controlElements[i].touchID == touchID) { return true; }
+    }
+    return false;
+}
+
+static void touch_forward_down_to_djui(struct TouchEvent* event) {
+    if (sDjuiTouchID != 0) {
+        // a second finger is ignored, unless the first one went quiet (its release may have been lost)
+        if (clock_elapsed() - sDjuiTouchLastEvent < 3.0f) { return; }
+        djui_input_touch_event(DJUI_POINTER_CANCEL, sDjuiTouchID, event->x, event->y);
+    }
+    sDjuiTouchID = event->touchID;
+    sDjuiTouchLastEvent = clock_elapsed();
+    djui_input_touch_event(DJUI_POINTER_DOWN, event->touchID, event->x, event->y);
+}
 
 struct Position get_pos(ConfigControlElement *config) {
     struct Position ret;
@@ -174,6 +188,13 @@ void move_touch_element(struct TouchEvent *event, enum ConfigControlElementIndex
 
 void touch_down(struct TouchEvent* event) {
     gGamepadActive = false;
+
+    // an open menu is drawn on top of the controls, so touches on it belong to the menu
+    if (djui_input_touch_over_menu(event->x, event->y)) {
+        touch_forward_down_to_djui(event);
+        return;
+    }
+
     struct Position pos;
     s32 size;
     for(u32 i = 0; i < controlElementsLength; i++) {
@@ -230,19 +251,9 @@ void touch_down(struct TouchEvent* event) {
         }
     }
 
-    // A free touch (not on any control) while a DJUI menu is open can drag to scroll it.
-    if (!gInTouchConfig && djui_panel_is_active() && !gDjuiDisabled) {
-        bool claimed = false;
-        for (u32 i = 0; i < controlElementsLength; i++) {
-            if (controlElements[i].touchID == event->touchID) { claimed = true; break; }
-        }
-        if (!claimed) {
-            sMenuScrollTouchId = event->touchID;
-            sMenuScrollStartY = CORRECT_TOUCH_Y(event->y);
-            sMenuScrollLastY = sMenuScrollStartY;
-            sMenuScrollAccum = 0;
-            sMenuScrollActive = false;
-        }
+    // touches that didn't land on a control go to DJUI (text boxes, chat, menus)
+    if (!touch_is_claimed(event->touchID)) {
+        touch_forward_down_to_djui(event);
     }
 }
 
@@ -334,39 +345,14 @@ void touch_motion(struct TouchEvent* event) {
         }
     }
 
-    // Drag-to-scroll the active DJUI menu panel with a free finger.
-    if (!gInTouchConfig && event->touchID == sMenuScrollTouchId && djui_panel_is_active() && !gDjuiDisabled) {
-        // make sure this touch still isn't claimed by a control
-        bool claimed = false;
-        for (u32 i = 0; i < controlElementsLength; i++) {
-            if (controlElements[i].touchID == event->touchID) { claimed = true; break; }
-        }
-        if (!claimed) {
-            f32 y = CORRECT_TOUCH_Y(event->y);
-            f32 dy = y - sMenuScrollLastY;
-            sMenuScrollLastY = y;
-
-            if (!sMenuScrollActive) {
-                // wait until the finger moves past a small deadzone so taps still work;
-                // apply only the motion beyond the deadzone so scrolling starts smoothly
-                sMenuScrollAccum += dy;
-                if (fabsf(sMenuScrollAccum) > 12.0f) {
-                    sMenuScrollActive = true;
-                    dy = sMenuScrollAccum - (sMenuScrollAccum > 0 ? 12.0f : -12.0f);
-                    sMenuScrollAccum = 0;
-                } else {
-                    dy = 0;
-                }
-            }
-
-            if (sMenuScrollActive && dy != 0) {
-                struct DjuiThreePanel* panel = djui_panel_get_active();
-                if (panel != NULL) {
-                    // API space is SCREEN_HEIGHT_API tall, DJUI space is SCREEN_HEIGHT
-                    f32 scrollAmt = dy * ((f32)SCREEN_HEIGHT / (f32)SCREEN_HEIGHT_API);
-                    if (djui_three_panel_scroll(panel, -scrollAmt)) { sMenuScrolled = true; }
-                }
-            }
+    // DJUI follows its finger; if that finger slid onto a control, the control takes it
+    if (event->touchID == sDjuiTouchID) {
+        if (touch_is_claimed(event->touchID)) {
+            djui_input_touch_event(DJUI_POINTER_CANCEL, event->touchID, event->x, event->y);
+            sDjuiTouchID = 0;
+        } else {
+            djui_input_touch_event(DJUI_POINTER_MOVE, event->touchID, event->x, event->y);
+            sDjuiTouchLastEvent = clock_elapsed();
         }
     }
 }
@@ -402,15 +388,9 @@ void touch_up(struct TouchEvent* event) {
         }
     }
 
-    if (event->touchID == sMenuScrollTouchId) {
-        if (sMenuScrolled) {
-            // a real scroll happened; suppress the click SDL synthesizes on release
-            djui_interactable_suppress_next_click();
-        }
-        sMenuScrollTouchId = 0;
-        sMenuScrollActive = false;
-        sMenuScrolled = false;
-        sMenuScrollAccum = 0;
+    if (event->touchID == sDjuiTouchID) {
+        djui_input_touch_event(DJUI_POINTER_UP, event->touchID, event->x, event->y);
+        sDjuiTouchID = 0;
     }
 }
 

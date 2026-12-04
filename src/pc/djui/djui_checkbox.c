@@ -38,7 +38,8 @@ void djui_checkbox_update_value(struct DjuiBase* base) {
     djui_base_set_visible(&checkbox->rectValue->base, *checkbox->value);
 }
 
-static void djui_checkbox_on_cursor_down_begin(struct DjuiBase* base, UNUSED bool inputCursor) {
+// toggles on click (release), so a touch that starts a scroll on the checkbox doesn't flip it
+static void djui_checkbox_on_click(struct DjuiBase* base) {
     struct DjuiCheckbox* checkbox = (struct DjuiCheckbox*)base;
     if (checkbox == NULL) { return; }
 
@@ -47,6 +48,14 @@ static void djui_checkbox_on_cursor_down_begin(struct DjuiBase* base, UNUSED boo
     if (base->interactable != NULL && base->interactable->on_value_change != NULL) {
         base->interactable->on_value_change(base);
     }
+}
+
+static void djui_checkbox_on_step(struct DjuiBase* base, s32 dir, u32 repeats) {
+    struct DjuiCheckbox* checkbox = (struct DjuiCheckbox*)base;
+    if (checkbox == NULL || repeats > 0) { return; }
+    // right turns on, left turns off
+    bool want = (dir > 0);
+    if (*checkbox->value != want) { djui_checkbox_on_click(base); }
 }
 
 static void djui_checkbox_destroy(struct DjuiBase* base) {
@@ -62,27 +71,30 @@ struct DjuiCheckbox* djui_checkbox_create(struct DjuiBase* parent, const char* m
 
     djui_base_init(parent, base, NULL, djui_checkbox_destroy);
     djui_interactable_create(base, djui_checkbox_update_style);
-    djui_interactable_hook_cursor_down(base, djui_checkbox_on_cursor_down_begin, NULL, NULL);
+    djui_interactable_hook_click(base, djui_checkbox_on_click);
+    djui_interactable_hook_step(base, djui_checkbox_on_step);
 
     struct DjuiText* text = djui_text_create(&checkbox->base, message);
     djui_base_set_alignment(&text->base, DJUI_HALIGN_LEFT, DJUI_VALIGN_CENTER);
     djui_base_set_size_type(&text->base, DJUI_SVT_RELATIVE, DJUI_SVT_RELATIVE);
     djui_base_set_size(&text->base, 1.0f, 1.0f);
-    djui_text_set_alignment(text, DJUI_HALIGN_LEFT, DJUI_VALIGN_BOTTOM);
+    djui_text_set_alignment(text, DJUI_HALIGN_LEFT, DJUI_VALIGN_CENTER);
     djui_text_set_drop_shadow(text, 64, 64, 64, 100);
     checkbox->text = text;
 
     struct DjuiRect* rect = djui_rect_create(&checkbox->base);
     djui_base_set_alignment(&rect->base, DJUI_HALIGN_RIGHT, DJUI_VALIGN_CENTER);
     djui_base_set_size_type(&rect->base, DJUI_SVT_ASPECT_RATIO, DJUI_SVT_RELATIVE);
-    djui_base_set_size(&rect->base, 1.0f, 1.0f);
+    djui_base_set_size(&rect->base, 1.0f, djui_touch_layout() ? 0.75f : 1.0f);
     djui_base_set_color(&rect->base, 0, 0, 0, 0);
     djui_base_set_border_width(&rect->base, 2);
     checkbox->rect = rect;
 
     struct DjuiRect* rectValue = djui_rect_create(&rect->base);
     djui_base_set_size_type(&rectValue->base, DJUI_SVT_ABSOLUTE, DJUI_SVT_ABSOLUTE);
-    djui_base_set_size(&rectValue->base, 16, 16);
+    // the check mark is half the box
+    f32 checkSize = DJUI_ROW_HEIGHT * (djui_touch_layout() ? 0.75f : 1.0f) * 0.5f;
+    djui_base_set_size(&rectValue->base, checkSize, checkSize);
     djui_base_set_alignment(&rectValue->base, DJUI_HALIGN_CENTER, DJUI_VALIGN_CENTER);
     djui_base_set_visible(&rectValue->base, *value);
     checkbox->rectValue = rectValue;
@@ -91,7 +103,7 @@ struct DjuiCheckbox* djui_checkbox_create(struct DjuiBase* parent, const char* m
 
     djui_checkbox_update_style(base);
     djui_base_set_size_type(base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
-    djui_base_set_size(base, 1.0f, 32);
+    djui_base_set_size(base, 1.0f, DJUI_ROW_HEIGHT);
     djui_interactable_hook_value_change(base, on_value_change);
 
     return checkbox;

@@ -572,7 +572,8 @@ static bool djui_inputbox_render(struct DjuiBase* base) {
 
     // translate position
     f32 translatedX = comp->x + inputbox->viewX;
-    f32 translatedY = comp->y + inputbox->yOffset;
+    // text is laid out for a 32 unit box; center it in taller (touch layout) boxes
+    f32 translatedY = comp->y + inputbox->yOffset + fmax(0, (comp->height - 32.0f) * 0.5f);
     djui_gfx_position_translate(&translatedX, &translatedY);
     create_dl_translation_matrix(DJUI_MTX_PUSH, translatedX, translatedY, 0);
 
@@ -656,7 +657,7 @@ struct DjuiInputbox* djui_inputbox_create(struct DjuiBase* parent, u16 bufferSiz
     inputbox->yOffset = DJUI_INPUTBOX_YOFF;
 
     djui_base_init(parent, base, djui_inputbox_render, djui_inputbox_destroy);
-    djui_base_set_size(base, 200, 32);
+    djui_base_set_size(base, 200, DJUI_ROW_HEIGHT);
     djui_base_set_border_width(base, 2);
     djui_inputbox_set_text_color(inputbox, textColor->r, textColor->g, textColor->b, textColor->a);
     djui_interactable_create(base, djui_inputbox_update_style);

@@ -11,6 +11,7 @@
 #include "djui_panel_mod_menu.h"
 #include "pc/pc_main.h"
 #include "pc/network/network.h"
+#include "pc/network/version.h"
 #include "pc/lua/smlua_hooks.h"
 #include "game/object_helpers.h"
 #include "behavior_table.h"
@@ -115,6 +116,15 @@ void djui_panel_pause_create(struct DjuiBase* caller) {
             djui_button_create(body, DLANG(PAUSE, DISCONNECT), DJUI_BUTTON_STYLE_BACK, djui_panel_pause_quit);
         }
     }
+
+    // version + build id, so builds on different devices can be compared
+    char versionText[MAX_VERSION_LENGTH + 64] = { 0 };
+    snprintf(versionText, sizeof(versionText), "%s (%s)", get_version(), get_build_id());
+    struct DjuiText* version = djui_text_create(&panel->base, versionText);
+    djui_base_set_size_type(&version->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
+    djui_base_set_size(&version->base, 1.0f, 1.0f);
+    djui_base_set_color(&version->base, 140, 140, 140, 255);
+    djui_text_set_alignment(version, DJUI_HALIGN_RIGHT, DJUI_VALIGN_BOTTOM);
 
     djui_panel_add(caller, panel, defaultBase);
     gInteractableOverridePad = true;

@@ -43,6 +43,8 @@ struct DjuiInteractable {
     void (*on_text_editing)(struct DjuiBase*, char* text, int cursorPos);
     void (*on_scroll)(struct DjuiBase*, float x, float y);
     void (*on_enabled_change)(struct DjuiBase*);
+    // keyboard/gamepad left (-1) or right (+1) while hovered; repeats counts held auto-repeats
+    void (*on_step)(struct DjuiBase*, s32 dir, u32 repeats);
 };
 
 extern bool gInteractableOverridePad;
@@ -65,6 +67,7 @@ void djui_interactable_on_text_input(char *text);
 void djui_interactable_on_text_editing(char* text, int cursorPos);
 void djui_interactable_on_scroll(float x, float y);
 void djui_interactable_suppress_next_click(void);
+void djui_interactable_on_base_destroyed(struct DjuiBase* base);
 
 void djui_interactable_update(void);
 
@@ -103,6 +106,9 @@ void djui_interactable_hook_text_editing(struct DjuiBase* base,
 
 void djui_interactable_hook_scroll(struct DjuiBase* base,
                                    void (*on_scroll)(struct DjuiBase*, float, float));
+
+void djui_interactable_hook_step(struct DjuiBase* base,
+                                 void (*on_step)(struct DjuiBase*, s32, u32));
 
 void djui_interactable_hook_enabled_change(struct DjuiBase *base,
                                            void (*on_enabled_change)(struct DjuiBase*));

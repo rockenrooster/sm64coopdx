@@ -1875,85 +1875,124 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
         nativePermissionResult(requestCode, result);
     }
 
+    // Asset folders bundled in the APK that get copied next to the game data.
+    private static final String[] COPIED_ASSET_FOLDERS = {"lang", "mods", "dynos", "palettes"};
+    private static final String ASSET_STAMP_FILE = ".assets_stamp";
+
     // https://stackoverflow.com/a/8366081/11708026
+    // Folders that already exist on disk used to be skipped forever, so after
+    // updating the APK the game kept running with the lang/mods/palettes of the
+    // first install (e.g. new language keys showing up as raw "SOME_KEY" text).
+    // Now everything is re-copied whenever the installed APK changes, tracked by
+    // a stamp file holding the package's version and last update time.
     public static void copyAssetFilesToDir(String destpath) {
         destpath = destpath + "/";
         SDLActivity activity = (SDLActivity)getContext();
-        activity.copyFileOrDir("", destpath); // copy all files in assets folder in my project
-    }
 
-    public void copyFileOrDir(String srcpath, String destpath) {
-        AssetManager assetManager = this.getAssets();
-        String assets[] = null;
-        try {
-            Log.i("tag", "copyFileOrDir() "+ srcpath);
-            assets = assetManager.list(srcpath);
-            if (assets.length == 0) {
-                copyFile(srcpath, destpath);
-            } else {
-                String fullPath = destpath + srcpath;
-                String[] copiedFolders = {"lang", "mods", "dynos", "palettes"};
-                Log.i("tag", "path="+fullPath);
-                File dir = new File(fullPath);
-                if (!dir.exists())
-                    if (!dir.mkdirs())
-                        Log.i("tag", "could not create dir "+fullPath);
-                for (int i = 0; i < assets.length; ++i) {
-                    String p;
-                    if (srcpath.equals(""))
-                        p = "";
-                    else
-                        p = srcpath + "/";
+        File stampFile = new File(destpath, ASSET_STAMP_FILE);
+        String stamp = activity.getAssetStamp();
+        boolean refresh = (stamp == null) || !stamp.equals(readTextFile(stampFile));
+        if (refresh) {
+            Log.i("tag", "APK changed since assets were last copied, refreshing them");
+        }
 
-                    String name = assets[i];
-
-                    boolean shouldCopy = false;
-                    for (String folder : copiedFolders) {
-                        if (name.equals(folder) || srcpath.contains(folder)) {
-                            shouldCopy = true;
-                            break;
-                        }
-                    }
-
-                    File destFolder = new File(destpath, name);
-                    if (shouldCopy && !destFolder.exists()) {
-                        copyFileOrDir(p + name, destpath);
-                    }
-                }
-            }
-        } catch (IOException ex) {
-            Log.e("tag", "I/O Exception", ex);
+        boolean ok = activity.copyFileOrDir("", destpath, refresh); // copy all files in assets folder in my project
+        if (refresh && ok && stamp != null) {
+            writeTextFile(stampFile, stamp);
         }
     }
 
-    public void copyFile(String filename, String destpath) {
+    private String getAssetStamp() {
+        try {
+            android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return info.versionName + "/" + info.lastUpdateTime;
+        } catch (Exception e) {
+            Log.e("tag", "Could not read package info: " + e);
+            return null;
+        }
+    }
+
+    private static String readTextFile(File file) {
+        if (!file.exists()) { return null; }
+        try (java.io.FileInputStream in = new java.io.FileInputStream(file)) {
+            byte[] data = new byte[(int)file.length()];
+            int len = in.read(data);
+            return (len <= 0) ? "" : new String(data, 0, len, "UTF-8").trim();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static void writeTextFile(File file, String text) {
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(text.getBytes("UTF-8"));
+        } catch (Exception e) {
+            Log.e("tag", "Could not write " + file + ": " + e);
+        }
+    }
+
+    // Returns false if anything failed to copy.
+    public boolean copyFileOrDir(String srcpath, String destpath, boolean overwrite) {
+        AssetManager assetManager = this.getAssets();
+        try {
+            Log.i("tag", "copyFileOrDir() "+ srcpath);
+            String[] assets = assetManager.list(srcpath);
+            if (assets.length == 0) {
+                return copyFile(srcpath, destpath);
+            }
+
+            String fullPath = destpath + srcpath;
+            File dir = new File(fullPath);
+            if (!dir.exists() && !dir.mkdirs()) {
+                Log.e("tag", "could not create dir "+fullPath);
+                return false;
+            }
+
+            boolean ok = true;
+            boolean topLevel = srcpath.equals("");
+            for (String name : assets) {
+                if (topLevel) {
+                    // only the game folders; keep existing ones unless the APK changed
+                    boolean isGameFolder = false;
+                    for (String folder : COPIED_ASSET_FOLDERS) {
+                        if (name.equals(folder)) { isGameFolder = true; break; }
+                    }
+                    if (!isGameFolder) { continue; }
+                    if (!overwrite && new File(destpath, name).exists()) { continue; }
+                }
+                String p = topLevel ? name : srcpath + "/" + name;
+                if (!copyFileOrDir(p, destpath, overwrite)) { ok = false; }
+            }
+            return ok;
+        } catch (IOException ex) {
+            Log.e("tag", "I/O Exception", ex);
+            return false;
+        }
+    }
+
+    public boolean copyFile(String filename, String destpath) {
         AssetManager assetManager = this.getAssets();
 
-        InputStream in = null;
-        OutputStream out = null;
         String newFileName = null;
-        try {
-            Log.i("tag", "copyFile() "+filename);
-            in = assetManager.open(filename);
-            if (filename.endsWith(".jpg")) // extension was added to avoid compression on APK file
-                newFileName = destpath + filename.substring(0, filename.length()-4);
-            else
-                newFileName = destpath + filename;
-            out = new FileOutputStream(newFileName);
+        if (filename.endsWith(".jpg")) // extension was added to avoid compression on APK file
+            newFileName = destpath + filename.substring(0, filename.length()-4);
+        else
+            newFileName = destpath + filename;
 
-            byte[] buffer = new byte[1024];
+        Log.i("tag", "copyFile() "+filename);
+        try (InputStream in = assetManager.open(filename);
+             OutputStream out = new FileOutputStream(newFileName)) {
+            byte[] buffer = new byte[65536];
             int read;
             while ((read = in.read(buffer)) != -1) {
                 out.write(buffer, 0, read);
             }
-            in.close();
-            in = null;
             out.flush();
-            out.close();
-            out = null;
+            return true;
         } catch (Exception e) {
             Log.e("tag", "Exception in copyFile() of "+newFileName);
             Log.e("tag", "Exception in copyFile() "+e.toString());
+            return false;
         }
     }
 

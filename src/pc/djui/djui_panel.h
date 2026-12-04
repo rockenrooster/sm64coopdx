@@ -4,6 +4,8 @@
 #define DJUI_DEFAULT_PANEL_WIDTH (500.0f + (16 * 2.0f))
 #define DJUI_PANEL_HEADER_OFFSET (-16)
 #define DJUI_PANEL_MOVE_MAX 1.0f
+// minimum gap kept between a panel and the screen edge when it has to shrink
+#define DJUI_PANEL_SCREEN_EDGE 8.0f
 
 struct DjuiPanel {
     struct DjuiBase* base;

@@ -63,7 +63,28 @@ android {
             }
         }
     }
+    // Writes build/us_pc/build_id.h (git commit) for version.c, matching what
+    // the desktop Makefile generates. Only rewritten when the id changes so
+    // ndk-build doesn't recompile needlessly.
+    tasks.register("generateBuildId") {
+        outputs.upToDateWhen { false }
+        doLast {
+            def id = "unknown"
+            try {
+                def proc = ["git", "-C", rootProject.projectDir.absolutePath, "describe", "--always", "--dirty", "--abbrev=9"].execute()
+                def out = proc.text.trim()
+                if (proc.waitFor() == 0 && out) { id = out }
+            } catch (Exception ignored) { }
+            def header = new File(rootProject.projectDir, "build/us_pc/build_id.h")
+            def content = "#define BUILD_ID \"${id}\"\n"
+            if (!header.exists() || header.text != content) {
+                header.parentFile.mkdirs()
+                header.text = content
+            }
+        }
+    }
     preBuild.dependsOn copyGameAssets
+    preBuild.dependsOn generateBuildId
     namespace 'com.maniscat2.sm64coopdx'
     lint {
         abortOnError false

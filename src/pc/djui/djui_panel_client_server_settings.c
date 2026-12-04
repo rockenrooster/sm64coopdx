@@ -52,18 +52,19 @@ void djui_panel_client_server_settings_create(struct DjuiBase* caller) {
         struct DjuiCheckbox* checkbox4 = djui_checkbox_create(body, DLANG(HOST_SETTINGS, NAMETAGS), (bool*)&gServerSettings.nametags, NULL);
         djui_base_set_enabled(&checkbox4->base, false);
 
-        struct DjuiRect* rect1 = djui_rect_container_create(body, 32);
+        struct DjuiRect* rect1 = djui_rect_container_create(body, DJUI_ROW_HEIGHT);
         {
             struct DjuiText* text1 = djui_text_create(&rect1->base, DLANG(HOST_SETTINGS, AMOUNT_OF_PLAYERS));
             djui_base_set_size_type(&text1->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
             djui_base_set_color(&text1->base, 220, 220, 220, 255);
             djui_base_set_size(&text1->base, 0.585f, 64);
+            djui_base_set_location(&text1->base, 0, DJUI_ROW_LABEL_OFFSET);
             djui_base_set_alignment(&text1->base, DJUI_HALIGN_LEFT, DJUI_VALIGN_TOP);
             djui_text_set_drop_shadow(text1, 64, 64, 64, 100);
 
             struct DjuiInputbox* inputbox1 = djui_inputbox_create(&rect1->base, 32);
             djui_base_set_size_type(&inputbox1->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
-            djui_base_set_size(&inputbox1->base, 0.45f, 32);
+            djui_base_set_size(&inputbox1->base, 0.45f, DJUI_ROW_HEIGHT);
             djui_base_set_alignment(&inputbox1->base, DJUI_HALIGN_RIGHT, DJUI_VALIGN_TOP);
             char limitString[32] = { 0 };
             snprintf(limitString, 32, "%d", gServerSettings.maxPlayers);

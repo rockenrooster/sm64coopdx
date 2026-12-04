@@ -54,7 +54,7 @@ struct DjuiLobbyEntry* djui_lobby_entry_create(struct DjuiBase* parent, char* ho
 
     djui_base_init(parent, base, djui_rect_render, djui_lobby_entry_destroy);
     djui_base_set_size_type(&lobbyEntry->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
-    djui_base_set_size(&lobbyEntry->base, 1.0f, 32);
+    djui_base_set_size(&lobbyEntry->base, 1.0f, DJUI_ROW_HEIGHT);
     djui_base_set_color(&lobbyEntry->base, 255, 255, 255, 128);
     djui_base_set_border_color(&lobbyEntry->base, 128, 128, 128, 255);
     djui_base_set_border_width(&lobbyEntry->base, 2);

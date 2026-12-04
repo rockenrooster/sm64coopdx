@@ -264,18 +264,19 @@ static void djui_panel_player_edit_palette_create(struct DjuiBase* caller) {
         sCurrentPlayerPart = PANTS;
         djui_selectionbox_create(body, DLANG(PLAYER, PART), sPartStrings, PLAYER_PART_MAX, &sCurrentPlayerPart, djui_panel_player_edit_palette_part_changed);
 
-        struct DjuiRect* rect1 = djui_rect_container_create(body, 32);
+        struct DjuiRect* rect1 = djui_rect_container_create(body, DJUI_ROW_HEIGHT);
         {
             struct DjuiText* text1 = djui_text_create(&rect1->base, DLANG(PLAYER, HEX_CODE));
             djui_base_set_size_type(&text1->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
             djui_base_set_color(&text1->base, 220, 220, 220, 255);
             djui_base_set_size(&text1->base, 0.585f, 64);
+            djui_base_set_location(&text1->base, 0, DJUI_ROW_LABEL_OFFSET);
             djui_base_set_alignment(&text1->base, DJUI_HALIGN_LEFT, DJUI_VALIGN_TOP);
             djui_text_set_drop_shadow(text1, 64, 64, 64, 100);
 
             sHexColorTextBox = djui_inputbox_create(&rect1->base, 7);
             djui_base_set_size_type(&sHexColorTextBox->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
-            djui_base_set_size(&sHexColorTextBox->base, 0.45f, 32);
+            djui_base_set_size(&sHexColorTextBox->base, 0.45f, DJUI_ROW_HEIGHT);
             djui_base_set_alignment(&sHexColorTextBox->base, DJUI_HALIGN_RIGHT, DJUI_VALIGN_TOP);
             djui_panel_player_edit_palette_update_hex_code_box();
             djui_interactable_hook_value_change(&sHexColorTextBox->base, djui_panel_player_edit_palette_hex_code_changed);
@@ -310,30 +311,31 @@ static void djui_panel_player_edit_palette_create(struct DjuiBase* caller) {
         djui_base_set_gradient(&rectValue->base, false);
         sColorRect = rectValue;
 
-        struct DjuiRect* rect2 = djui_rect_container_create(body, 32);
+        struct DjuiRect* rect2 = djui_rect_container_create(body, DJUI_ROW_HEIGHT);
         {
             struct DjuiText* text1 = djui_text_create(&rect2->base, DLANG(PLAYER, PRESET_NAME));
             djui_base_set_size_type(&text1->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
             djui_base_set_color(&text1->base, 220, 220, 220, 255);
             djui_base_set_size(&text1->base, 0.585f, 64);
+            djui_base_set_location(&text1->base, 0, DJUI_ROW_LABEL_OFFSET);
             djui_base_set_alignment(&text1->base, DJUI_HALIGN_LEFT, DJUI_VALIGN_TOP);
             djui_text_set_drop_shadow(text1, 64, 64, 64, 100);
 
             sPalettePresetNameTextBox = djui_inputbox_create(&rect2->base, 32);
             djui_inputbox_set_text(sPalettePresetNameTextBox, djui_panel_player_edit_palette_preset_name_get_text());
             djui_base_set_size_type(&sPalettePresetNameTextBox->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
-            djui_base_set_size(&sPalettePresetNameTextBox->base, 0.45f, 32);
+            djui_base_set_size(&sPalettePresetNameTextBox->base, 0.45f, DJUI_ROW_HEIGHT);
             djui_base_set_alignment(&sPalettePresetNameTextBox->base, DJUI_HALIGN_RIGHT, DJUI_VALIGN_TOP);
             djui_interactable_hook_value_change(&sPalettePresetNameTextBox->base, djui_panel_player_edit_palette_preset_name_text_change);
             djui_interactable_hook_focus(&sPalettePresetNameTextBox->base, djui_inputbox_on_focus_begin, NULL, djui_panel_player_edit_palette_preset_name_on_focus_end);
         }
 
-        struct DjuiRect* rect3 = djui_rect_container_create(body, 32);
+        struct DjuiRect* rect3 = djui_rect_container_create(body, DJUI_ROW_HEIGHT);
         {
             struct DjuiButton* button1 = djui_button_left_create(&rect3->base, DLANG(PLAYER, DELETE_PRESET), DJUI_BUTTON_STYLE_NORMAL, djui_panel_player_edit_palette_delete);
-            djui_base_set_size(&button1->base, 0.485f, 32);
+            djui_base_set_size(&button1->base, 0.485f, DJUI_ROW_HEIGHT);
             struct DjuiButton* button2 = djui_button_right_create(&rect3->base, DLANG(PLAYER, SAVE_PRESET), DJUI_BUTTON_STYLE_NORMAL, djui_panel_player_edit_palette_export);
-            djui_base_set_size(&button2->base, 0.485f, 32);
+            djui_base_set_size(&button2->base, 0.485f, DJUI_ROW_HEIGHT);
         }
 
 #ifndef TOUCH_CONTROLS
@@ -373,30 +375,31 @@ static void djui_panel_player_name_active_palette(struct DjuiBase* caller) {
     struct DjuiBase* body = djui_three_panel_get_body(panel);
 
     {
-        struct DjuiRect* rect2 = djui_rect_container_create(body, 32);
+        struct DjuiRect* rect2 = djui_rect_container_create(body, DJUI_ROW_HEIGHT);
         {
             struct DjuiText* text1 = djui_text_create(&rect2->base, DLANG(PLAYER, PRESET_NAME));
             djui_base_set_size_type(&text1->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
             djui_base_set_color(&text1->base, 220, 220, 220, 255);
             djui_base_set_size(&text1->base, 0.585f, 64);
+            djui_base_set_location(&text1->base, 0, DJUI_ROW_LABEL_OFFSET);
             djui_base_set_alignment(&text1->base, DJUI_HALIGN_LEFT, DJUI_VALIGN_TOP);
             djui_text_set_drop_shadow(text1, 64, 64, 64, 100);
 
             sPalettePresetNameTextBox = djui_inputbox_create(&rect2->base, 32);
             djui_inputbox_set_text(sPalettePresetNameTextBox, djui_panel_player_edit_palette_preset_name_get_text());
             djui_base_set_size_type(&sPalettePresetNameTextBox->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
-            djui_base_set_size(&sPalettePresetNameTextBox->base, 0.45f, 32);
+            djui_base_set_size(&sPalettePresetNameTextBox->base, 0.45f, DJUI_ROW_HEIGHT);
             djui_base_set_alignment(&sPalettePresetNameTextBox->base, DJUI_HALIGN_RIGHT, DJUI_VALIGN_TOP);
             djui_interactable_hook_value_change(&sPalettePresetNameTextBox->base, djui_panel_player_edit_palette_preset_name_text_change);
             djui_interactable_hook_focus(&sPalettePresetNameTextBox->base, djui_inputbox_on_focus_begin, NULL, djui_panel_player_edit_palette_preset_name_on_focus_end);
         }
 
-        struct DjuiRect* rect3 = djui_rect_container_create(body, 32);
+        struct DjuiRect* rect3 = djui_rect_container_create(body, DJUI_ROW_HEIGHT);
         {
             struct DjuiButton* button1 = djui_button_left_create(&rect3->base, DLANG(MENU, CANCEL), DJUI_BUTTON_STYLE_NORMAL, djui_panel_menu_back);
-            djui_base_set_size(&button1->base, 0.485f, 32);
+            djui_base_set_size(&button1->base, 0.485f, DJUI_ROW_HEIGHT);
             struct DjuiButton* button2 = djui_button_right_create(&rect3->base, DLANG(PLAYER, SAVE_PRESET), DJUI_BUTTON_STYLE_NORMAL, djui_panel_player_active_palette_export);
-            djui_base_set_size(&button2->base, 0.485f, 32);
+            djui_base_set_size(&button2->base, 0.485f, DJUI_ROW_HEIGHT);
         }
 
         {
@@ -508,18 +511,19 @@ void djui_panel_player_create(struct DjuiBase* caller) {
     struct DjuiThreePanel* panel = djui_panel_menu_create(DLANG(PLAYER, PLAYER_TITLE), true);
     struct DjuiBase* body = djui_three_panel_get_body(panel);
     {
-        struct DjuiRect* rect1 = djui_rect_container_create(body, 32);
+        struct DjuiRect* rect1 = djui_rect_container_create(body, DJUI_ROW_HEIGHT);
         {
             struct DjuiText* text1 = djui_text_create(&rect1->base, DLANG(PLAYER, NAME));
             djui_base_set_size_type(&text1->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
             djui_base_set_color(&text1->base, 220, 220, 220, 255);
             djui_base_set_size(&text1->base, 0.585f, 64);
+            djui_base_set_location(&text1->base, 0, DJUI_ROW_LABEL_OFFSET);
             djui_base_set_alignment(&text1->base, DJUI_HALIGN_LEFT, DJUI_VALIGN_TOP);
             djui_text_set_drop_shadow(text1, 64, 64, 64, 100);
 
             struct DjuiInputbox* inputbox1 = djui_inputbox_create(&rect1->base, MAX_CONFIG_STRING);
             djui_base_set_size_type(&inputbox1->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
-            djui_base_set_size(&inputbox1->base, 0.45f, 32);
+            djui_base_set_size(&inputbox1->base, 0.45f, DJUI_ROW_HEIGHT);
             djui_base_set_alignment(&inputbox1->base, DJUI_HALIGN_RIGHT, DJUI_VALIGN_TOP);
             if (network_player_name_valid(configPlayerName)) {
                 djui_inputbox_set_text(inputbox1, configPlayerName);

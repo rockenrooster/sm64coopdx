@@ -8,6 +8,7 @@
 #include "pc/gfx/gfx_window_manager_api.h"
 #include "gfx_dimensions.h"
 #include "djui_gfx.h"
+#include "djui_panel.h"
 #include "pc/debuglog.h"
 #include "engine/math_util.h"
 
@@ -67,11 +68,44 @@ f32 round_to_multiple_f(f32 value, f32 multiple) {
     return roundf(value / multiple) * multiple;
 }
 
+// one DJUI unit in the touch layout is this many millimeters on screen,
+// which makes a 64 unit button about 9mm tall: comfortable for a finger
+#define DJUI_TOUCH_MM_PER_UNIT 0.14f
+// the touch layout never shrinks the screen below this many units, so menus still fit
+#define DJUI_TOUCH_MIN_SCREEN_HEIGHT 480.0f
+
+static f32 djui_gfx_get_auto_scale(u32 windowHeight) {
+    return clamp(round_to_multiple_f(((f32)windowHeight / (f32)SCREEN_HEIGHT) / 4.0f, 0.5f), 0.5f, 1.5f);
+}
+
+static f32 djui_gfx_get_touch_scale(u32 windowWidth, u32 windowHeight) {
+    // never smaller than the regular layout (low dpi monitors with the touch layout forced on)
+    f32 scale = fmax(djui_input_get_dpi() * DJUI_TOUCH_MM_PER_UNIT / 25.4f, djui_gfx_get_auto_scale(windowHeight));
+
+    // the scale option still works as a multiplier on top of the physical size
+    switch (configDjuiScale) {
+        case 1:  scale *= 0.75f; break;
+        case 2:  scale *= 0.875f; break;
+        case 4:  scale *= 1.25f; break;
+        default: break;
+    }
+
+    f32 maxScale = fmin((f32)windowHeight / DJUI_TOUCH_MIN_SCREEN_HEIGHT,
+                        (f32)windowWidth / (DJUI_DEFAULT_PANEL_WIDTH + 32.0f));
+    return clamp(scale, 0.5f, fmax(maxScale, 0.5f));
+}
+
 f32 djui_gfx_get_scale(void) {
+    u32 windowWidth, windowHeight;
+    gfx_get_dimensions(&windowWidth, &windowHeight);
+    if (windowWidth == 0 || windowHeight == 0) { return 1.0f; }
+
+    if (djui_touch_layout()) {
+        return djui_gfx_get_touch_scale(windowWidth, windowHeight);
+    }
+
     if (configDjuiScale == 0) { // auto
-        u32 windowWidth, windowHeight;
-        gfx_get_dimensions(&windowWidth, &windowHeight);
-        return clamp(round_to_multiple_f(((f32)windowHeight / (f32)SCREEN_HEIGHT) / 4.0f, 0.5f), 0.5f, 1.5f);
+        return djui_gfx_get_auto_scale(windowHeight);
     } else {
         switch (configDjuiScale) {
             case 1:  return 0.5f;

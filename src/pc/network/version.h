@@ -38,6 +38,9 @@
 #define MAX_VERSION_LENGTH 128
 
 const char* get_version(void);
+// Git commit the binary was built from (e.g. "5d2fc681a" or "5d2fc681a-dirty").
+// Display only - network compatibility still uses get_version().
+const char* get_build_id(void);
 #ifdef COMPILE_TIME
 const char* get_version_with_build_date(void);
 #endif

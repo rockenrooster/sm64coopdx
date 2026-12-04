@@ -103,9 +103,9 @@ void djui_panel_host_create(struct DjuiBase* caller) {
         }
         #endif
 
-        struct DjuiRect* rect1 = djui_rect_container_create(body, 32);
+        struct DjuiRect* rect1 = djui_rect_container_create(body, DJUI_ROW_HEIGHT);
         {
-            sRectPort = djui_rect_container_create(&rect1->base, 32);
+            sRectPort = djui_rect_container_create(&rect1->base, DJUI_ROW_HEIGHT);
             djui_base_set_location(&sRectPort->base, 0, 0);
             djui_base_set_visible(&sRectPort->base, (configNetworkSystem == NS_SOCKET));
             {
@@ -113,6 +113,7 @@ void djui_panel_host_create(struct DjuiBase* caller) {
                 djui_base_set_size_type(&text1->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
                 djui_base_set_color(&text1->base, 220, 220, 220, 255);
                 djui_base_set_size(&text1->base, 0.585f, 64);
+                djui_base_set_location(&text1->base, 0, DJUI_ROW_LABEL_OFFSET);
                 djui_base_set_alignment(&text1->base, DJUI_HALIGN_LEFT, DJUI_VALIGN_TOP);
                 djui_text_set_drop_shadow(text1, 64, 64, 64, 100);
                 if (gNetworkType == NT_SERVER) {
@@ -121,7 +122,7 @@ void djui_panel_host_create(struct DjuiBase* caller) {
 
                 sInputboxPort = djui_inputbox_create(&sRectPort->base, 32);
                 djui_base_set_size_type(&sInputboxPort->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
-                djui_base_set_size(&sInputboxPort->base, 0.45f, 32);
+                djui_base_set_size(&sInputboxPort->base, 0.45f, DJUI_ROW_HEIGHT);
                 djui_base_set_alignment(&sInputboxPort->base, DJUI_HALIGN_RIGHT, DJUI_VALIGN_TOP);
                 char portString[32] = { 0 };
                 snprintf(portString, 32, "%d", configHostPort);
@@ -134,7 +135,7 @@ void djui_panel_host_create(struct DjuiBase* caller) {
                 }
             }
 #ifdef COOPNET
-            sRectPassword = djui_rect_container_create(&rect1->base, 32);
+            sRectPassword = djui_rect_container_create(&rect1->base, DJUI_ROW_HEIGHT);
             djui_base_set_location(&sRectPassword->base, 0, 0);
             djui_base_set_visible(&sRectPassword->base, (configNetworkSystem == NS_COOPNET));
             {
@@ -142,6 +143,7 @@ void djui_panel_host_create(struct DjuiBase* caller) {
                 djui_base_set_size_type(&text1->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
                 djui_base_set_color(&text1->base, 220, 220, 220, 255);
                 djui_base_set_size(&text1->base, 0.585f, 64);
+                djui_base_set_location(&text1->base, 0, DJUI_ROW_LABEL_OFFSET);
                 djui_base_set_alignment(&text1->base, DJUI_HALIGN_LEFT, DJUI_VALIGN_TOP);
                 if (gNetworkType == NT_SERVER) {
                     djui_base_set_enabled(&text1->base, false);
@@ -150,7 +152,7 @@ void djui_panel_host_create(struct DjuiBase* caller) {
                 sInputboxPassword = djui_inputbox_create(&sRectPassword->base, 32);
                 sInputboxPassword->passwordChar[0] = '#';
                 djui_base_set_size_type(&sInputboxPassword->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
-                djui_base_set_size(&sInputboxPassword->base, 0.45f, 32);
+                djui_base_set_size(&sInputboxPassword->base, 0.45f, DJUI_ROW_HEIGHT);
                 djui_base_set_alignment(&sInputboxPassword->base, DJUI_HALIGN_RIGHT, DJUI_VALIGN_TOP);
                 char portPassword[64] = { 0 };
                 snprintf(portPassword, 64, "%s", configPassword);
@@ -165,19 +167,20 @@ void djui_panel_host_create(struct DjuiBase* caller) {
 #endif
         }
 
-        struct DjuiRect* rect2 = djui_rect_container_create(body, 32);
+        struct DjuiRect* rect2 = djui_rect_container_create(body, DJUI_ROW_HEIGHT);
         {
             struct DjuiText* text1 = djui_text_create(&rect2->base, DLANG(HOST, SAVE_SLOT));
             djui_base_set_size_type(&text1->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
             djui_base_set_color(&text1->base, 220, 220, 220, 255);
             djui_base_set_size(&text1->base, 0.585f, 64);
+            djui_base_set_location(&text1->base, 0, DJUI_ROW_LABEL_OFFSET);
             djui_base_set_alignment(&text1->base, DJUI_HALIGN_LEFT, DJUI_VALIGN_TOP);
             djui_text_set_drop_shadow(text1, 64, 64, 64, 100);
 
             char starString[64] = { 0 };
             snprintf(starString, 64, "%c x%d - %s", '~' + 1, save_file_get_total_star_count(configHostSaveSlot - 1, 0, 24), configSaveNames[configHostSaveSlot - 1]);
             struct DjuiButton* button1 = djui_button_create(&rect2->base, starString, DJUI_BUTTON_STYLE_NORMAL, djui_panel_host_save_create);
-            djui_base_set_size(&button1->base, 0.45f, 32);
+            djui_base_set_size(&button1->base, 0.45f, DJUI_ROW_HEIGHT);
             djui_base_set_alignment(&button1->base, DJUI_HALIGN_RIGHT, DJUI_VALIGN_TOP);
         }
 

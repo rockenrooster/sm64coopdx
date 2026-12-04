@@ -145,6 +145,9 @@ void djui_panel_main_menu_create(struct DjuiBase* caller) {
         char* djuiScaleChoices[5] = {DLANG(DJUI_THEMES, AUTO), "x0.5", "x0.75", "x1.0", "x1.5"};
         djui_selectionbox_create(body, DLANG(DJUI_THEMES, DJUI_SCALE), djuiScaleChoices, 5, &configDjuiScale, djui_panel_menu_options_djui_setting_change);
 
+        char* touchLayoutChoices[DJUI_TOUCH_LAYOUT_MAX] = { DLANG(DJUI_THEMES, AUTO), DLANG(DJUI_THEMES, ON), DLANG(DJUI_THEMES, OFF) };
+        djui_selectionbox_create(body, DLANG(DJUI_THEMES, TOUCH_LAYOUT), touchLayoutChoices, DJUI_TOUCH_LAYOUT_MAX, &configDjuiTouchLayout, djui_panel_menu_options_djui_setting_change);
+
         char* djuiFontChoices[2] = {DLANG(DJUI_THEMES, FONT_NORMAL), DLANG(DJUI_THEMES, FONT_ALIASED)};
         djui_selectionbox_create(body, DLANG(DJUI_THEMES, DJUI_FONT), djuiFontChoices, 2, &configDjuiThemeFont, djui_panel_menu_options_djui_setting_change);
 

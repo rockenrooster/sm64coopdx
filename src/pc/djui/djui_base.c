@@ -402,6 +402,7 @@ void djui_base_destroy(struct DjuiBase* base) {
     if (base == gInteractableFocus)     { gInteractableFocus = NULL; }
     if (base == gInteractableBinding)   { gInteractableBinding = NULL; }
     if (base == gInteractableMouseDown) { gInteractableMouseDown = NULL; }
+    djui_interactable_on_base_destroyed(base);
 
     // destroy this
     base->destroy(base);

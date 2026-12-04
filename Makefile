@@ -605,8 +605,9 @@ endif
 
 LANG_DIR := lang
 
-# Remove old lang dir
-_ := $(shell rm -rf ./$(BUILD_DIR)/$(LANG_DIR))
+# The lang and palettes dirs are refreshed by their (always-run) copy rules
+# below. They used to be deleted here at parse time, which left the build dir
+# with no lang folder whenever a build failed or stopped before linking.
 
 MOD_DIR := mods
 
@@ -615,8 +616,13 @@ _ := $(shell $(PYTHON) $(TOOLS_DIR)/remove_built_in_mods.py)
 
 PALETTES_DIR := palettes
 
-# Remove old palettes dir
-_ := $(shell rm -rf ./$(BUILD_DIR)/$(PALETTES_DIR))
+# Build identifier (git commit, "-dirty" if uncommitted changes) shown in the
+# menus so Windows and Android builds can be matched up. The header is only
+# rewritten when the id changes, so dependent objects don't rebuild needlessly.
+BUILD_ID_H := $(BUILD_DIR)/build_id.h
+_ := $(shell mkdir -p $(BUILD_DIR) && \
+  printf '\043define BUILD_ID "%s"\n' "$$(git describe --always --dirty --abbrev=9 2>/dev/null || echo unknown)" > $(BUILD_ID_H).tmp && \
+  (cmp -s $(BUILD_ID_H).tmp $(BUILD_ID_H) || mv -f $(BUILD_ID_H).tmp $(BUILD_ID_H)); rm -f $(BUILD_ID_H).tmp)
 
 # Automatic dependency files
 DEP_FILES := $(O_FILES:.o=.d) $(ULTRA_O_FILES:.o=.d) $(GODDARD_O_FILES:.o=.d) $(BUILD_DIR)/$(LD_SCRIPT).d
@@ -1194,7 +1200,7 @@ ifeq ($(TARGET_ANDROID),1)
 all: $(APK_SIGNED)
 EXE_DEPEND := $(APK_SIGNED)
 else
-all: $(EXE)
+all: $(BUILD_DIR)/$(LANG_DIR) $(BUILD_DIR)/$(PALETTES_DIR) $(EXE)
 endif
 
 ifeq ($(WINDOWS_BUILD),1)
@@ -1239,14 +1245,20 @@ $(BUILD_DIR)/$(COOPNET_LIBS):
 $(BUILD_DIR)/$(UPDATER_EXEC):
 	@$(CP) -f $(UPDATER_EXEC) $(BUILD_DIR)
 
-$(BUILD_DIR)/$(LANG_DIR):
-	@$(CP) -f -r $(LANG_DIR) $(BUILD_DIR)
+# lang and palettes are re-synced on every make run (FORCE) so the build dir
+# never runs with stale or missing files. They are order-only prerequisites
+# of the executable, so re-syncing them doesn't force a relink.
+$(BUILD_DIR)/$(LANG_DIR): FORCE
+	@rm -rf $@ && $(CP) -f -r $(LANG_DIR) $(BUILD_DIR)
 
 $(BUILD_DIR)/$(MOD_DIR):
 	$(CP) -f -r $(MOD_DIR) $(BUILD_DIR)
 
-$(BUILD_DIR)/$(PALETTES_DIR):
-	@$(CP) -f -r $(PALETTES_DIR) $(BUILD_DIR)
+$(BUILD_DIR)/$(PALETTES_DIR): FORCE
+	@rm -rf $@ && $(CP) -f -r $(PALETTES_DIR) $(BUILD_DIR)
+
+FORCE:
+.PHONY: FORCE
 
 # Extra object file dependencies
 
@@ -1616,7 +1628,7 @@ else
 	apksigner sign --cert platform/android/certificate.pem --key platform/android/key.pk8 $@ >/dev/null 2>&1
   endif
 
-  $(EXE): $(O_FILES) $(MIO0_FILES:.mio0=.o) $(ULTRA_O_FILES) $(GODDARD_O_FILES) $(BUILD_DIR)/$(RPC_LIBS) $(BUILD_DIR)/$(DISCORD_SDK_LIBS) $(BUILD_DIR)/$(COOPNET_LIBS) $(BUILD_DIR)/$(UPDATER_EXEC) $(BUILD_DIR)/$(LANG_DIR) $(BUILD_DIR)/$(MOD_DIR) $(BUILD_DIR)/$(PALETTES_DIR)
+  $(EXE): $(O_FILES) $(MIO0_FILES:.mio0=.o) $(ULTRA_O_FILES) $(GODDARD_O_FILES) $(BUILD_DIR)/$(RPC_LIBS) $(BUILD_DIR)/$(DISCORD_SDK_LIBS) $(BUILD_DIR)/$(COOPNET_LIBS) $(BUILD_DIR)/$(UPDATER_EXEC) $(BUILD_DIR)/$(MOD_DIR) | $(BUILD_DIR)/$(LANG_DIR) $(BUILD_DIR)/$(PALETTES_DIR)
 	@$(PRINT) "$(GREEN)Linking executable: $(BLUE)$@ $(NO_COL)\n"
 	$(V)$(LD) $(PROF_FLAGS) -L $(BUILD_DIR) -o $@ $(O_FILES) $(ULTRA_O_FILES) $(GODDARD_O_FILES) $(LDFLAGS)
 endif

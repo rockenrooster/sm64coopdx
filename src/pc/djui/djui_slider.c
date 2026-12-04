@@ -112,6 +112,23 @@ static void djui_slider_on_focus(struct DjuiBase* base, OSContPad* pad) {
     djui_slider_update_value(base);
 }
 
+static void djui_slider_on_step(struct DjuiBase* base, s32 dir, u32 repeats) {
+    struct DjuiSlider* slider = (struct DjuiSlider*)base;
+    if (slider->max <= slider->min) { return; }
+    // fine steps first, then speed up while held so large ranges stay usable
+    s32 range = (s32)(slider->max - slider->min);
+    s32 step = (repeats < 6) ? 1 : ((range / 40) > 1 ? (range / 40) : 1);
+    s32 value = (s32)*slider->value + ((dir > 0) ? step : -step);
+    value = fmin(value, (int)slider->max);
+    value = fmax(value, (int)slider->min);
+    if ((u32)value == *slider->value) { return; }
+    *slider->value = value;
+    if (base->interactable != NULL && base->interactable->on_value_change != NULL) {
+        base->interactable->on_value_change(base);
+    }
+    djui_slider_update_value(base);
+}
+
 static bool djui_slider_render(struct DjuiBase* base) {
     struct DjuiSlider *slider = (struct DjuiSlider *) base;
     struct DjuiText *text = slider->textValueForeground;
@@ -160,12 +177,13 @@ struct DjuiSlider* djui_slider_create(struct DjuiBase* parent, const char* messa
     djui_interactable_create(base, djui_slider_update_style);
     djui_interactable_hook_cursor_down(base, djui_slider_on_cursor_down_begin, NULL, djui_slider_on_cursor_down_end);
     djui_interactable_hook_focus(base, NULL, djui_slider_on_focus, NULL);
+    djui_interactable_hook_step(base, djui_slider_on_step);
 
     struct DjuiText* text = djui_text_create(&slider->base, message);
     djui_base_set_alignment(&text->base, DJUI_HALIGN_LEFT, DJUI_VALIGN_CENTER);
     djui_base_set_size_type(&text->base, DJUI_SVT_RELATIVE, DJUI_SVT_RELATIVE);
     djui_base_set_size(&text->base, 0.6f, 1.0f);
-    djui_text_set_alignment(text, DJUI_HALIGN_LEFT, DJUI_VALIGN_BOTTOM);
+    djui_text_set_alignment(text, DJUI_HALIGN_LEFT, DJUI_VALIGN_CENTER);
     djui_text_set_drop_shadow(text, 64, 64, 64, 100);
     slider->text = text;
 
@@ -201,7 +219,7 @@ struct DjuiSlider* djui_slider_create(struct DjuiBase* parent, const char* messa
 
     djui_base_set_size_type(base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
     djui_interactable_hook_value_change(base, on_value_change);
-    djui_base_set_size(base, 1.0f, 32);
+    djui_base_set_size(base, 1.0f, DJUI_ROW_HEIGHT);
 
     return slider;
 }

@@ -29,6 +29,7 @@ extern "C" {
     #include "pc/rom_checker.h"
     #include "pc/network/version.h"
     #include "pc/configfile.h"
+    #include "pc/djui/djui_input.h"
 }
 
 #include "pc/pc_main.h"
@@ -279,11 +280,60 @@ static void gfx_dxgi_on_scroll(WPARAM w_param) {
     dxgi.on_scroll(0, GET_WHEEL_DELTA_WPARAM(w_param)/120);
 }
 
+// the click that brings the window to the foreground shouldn't also click the UI
+static bool sDxgiIgnoreNextMouseDown = false;
+// true while we hold mouse capture for a DJUI press
+static bool sDxgiPressCaptured = false;
+
+static enum DjuiInputDevice gfx_dxgi_mouse_message_device(void) {
+    // mouse messages synthesized from touch or pen input carry this signature
+    const LPARAM MI_WP_SIGNATURE = 0xFF515700;
+    const LPARAM SIGNATURE_MASK = 0xFFFFFF00;
+    LPARAM extra = GetMessageExtraInfo();
+    return ((extra & SIGNATURE_MASK) == MI_WP_SIGNATURE) ? DJUI_INPUT_TOUCH : DJUI_INPUT_MOUSE;
+}
+
+static void gfx_dxgi_push_pointer_event(enum DjuiPointerType type, LPARAM l_param) {
+    f32 x = (f32)GET_X_LPARAM(l_param) - (f32)gfx_current_dimensions.x_adjust_4by3;
+    f32 y = (f32)GET_Y_LPARAM(l_param);
+    djui_input_pointer_event(type, gfx_dxgi_mouse_message_device(), 0, x, y);
+}
+
 static LRESULT CALLBACK gfx_dxgi_wnd_proc(HWND h_wnd, UINT message, WPARAM w_param, LPARAM l_param) {
     WCHAR wcsFileName[MAX_PATH];
     char szFileName[MAX_PATH];
 
     switch (message) {
+        case WM_MOUSEACTIVATE: {
+            if (GetForegroundWindow() != h_wnd && LOWORD(l_param) == HTCLIENT && HIWORD(l_param) == WM_LBUTTONDOWN) {
+                sDxgiIgnoreNextMouseDown = true;
+            }
+            break;
+        }
+        case WM_MOUSEMOVE: {
+            gfx_dxgi_push_pointer_event(DJUI_POINTER_MOVE, l_param);
+            break;
+        }
+        case WM_LBUTTONUP: {
+            gfx_dxgi_push_pointer_event(DJUI_POINTER_UP, l_param);
+            if (sDxgiPressCaptured) {
+                sDxgiPressCaptured = false;
+                ReleaseCapture();
+            }
+            break;
+        }
+        case WM_CAPTURECHANGED: {
+            // lost the mouse (alt-tab, another window grabbed it) mid-press
+            if (sDxgiPressCaptured && (HWND)l_param != h_wnd) {
+                sDxgiPressCaptured = false;
+                djui_input_pointer_event(DJUI_POINTER_CANCEL, DJUI_INPUT_MOUSE, 0, 0, 0);
+            }
+            break;
+        }
+        case WM_XBUTTONDOWN: {
+            if (GET_XBUTTON_WPARAM(w_param) == XBUTTON1) { djui_input_request_back(); }
+            return TRUE;
+        }
         case WM_SIZE: {
             gfx_dxgi_on_resize();
             return 0;
@@ -346,6 +396,14 @@ static LRESULT CALLBACK gfx_dxgi_wnd_proc(HWND h_wnd, UINT message, WPARAM w_par
                 }
                 return 0;
             }
+            if (sDxgiIgnoreNextMouseDown) {
+                sDxgiIgnoreNextMouseDown = false;
+                break;
+            }
+            // keep receiving the release even if it happens outside the window
+            gfx_dxgi_push_pointer_event(DJUI_POINTER_DOWN, l_param);
+            SetCapture(h_wnd);
+            sDxgiPressCaptured = (GetCapture() == h_wnd);
             break;
         }
         case WM_DROPFILES: {

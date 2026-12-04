@@ -59,6 +59,21 @@ void djui_panel_menu_back(UNUSED struct DjuiBase* base) {
     djui_panel_back();
 }
 
+// keeps the panel inside the screen on narrow windows / portrait phones
+static void djui_panel_menu_render_pre(struct DjuiBase* base, UNUSED bool* skipRender) {
+    struct DjuiThreePanel* panel = (struct DjuiThreePanel*)base;
+    if (base->parent == NULL || panel->preferredWidth <= 0 || base->width.type != DJUI_SVT_ABSOLUTE) { return; }
+
+    // a panel that set its own width after creation (mod list, touch editor) wants that width
+    if (base->width.value != panel->appliedWidth) { panel->preferredWidth = base->width.value; }
+
+    f32 screenWidth = base->parent->comp.width;
+    f32 width = fmin(panel->preferredWidth, screenWidth - DJUI_PANEL_SCREEN_EDGE * 2.0f);
+    width = fmin(fmax(width, 240.0f), panel->preferredWidth);
+    base->width.value = width;
+    panel->appliedWidth = width;
+}
+
 struct DjuiThreePanel* djui_panel_menu_create(char* headerText, bool forcedLeftSide) {
     struct DjuiThreePanel* panel = djui_three_panel_create(&gDjuiRoot->base, 64, 0, 0);
     struct DjuiTheme* theme = gDjuiThemes[configDjuiTheme];
@@ -69,6 +84,9 @@ struct DjuiThreePanel* djui_panel_menu_create(char* headerText, bool forcedLeftS
 
     djui_base_set_size_type(&panel->base, DJUI_SVT_ABSOLUTE, DJUI_SVT_RELATIVE);
     djui_base_set_size(&panel->base, DJUI_DEFAULT_PANEL_WIDTH * widthMultiplier, heightMultiplier);
+    panel->preferredWidth = DJUI_DEFAULT_PANEL_WIDTH * widthMultiplier;
+    panel->appliedWidth = panel->preferredWidth;
+    panel->base.on_render_pre = djui_panel_menu_render_pre;
     djui_base_set_color(&panel->base, three.rectColor.r, three.rectColor.g, three.rectColor.b, three.rectColor.a);
     djui_base_set_border_color(&panel->base, three.borderColor.r, three.borderColor.g, three.borderColor.b, three.borderColor.a);
     if (center) djui_base_set_alignment(&panel->base, DJUI_HALIGN_CENTER, DJUI_VALIGN_CENTER);

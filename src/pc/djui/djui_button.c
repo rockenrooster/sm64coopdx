@@ -52,7 +52,7 @@ struct DjuiButton* djui_button_create(struct DjuiBase* parent, const char* messa
     struct DjuiBase* base     = &button->base;
 
     djui_base_init(parent, base, NULL, djui_button_destroy);
-    djui_base_set_size(base, 200, configDjuiThemeCenter ? 50 : 64);
+    djui_base_set_size(base, 200, DJUI_BUTTON_HEIGHT);
     djui_base_set_border_width(base, 2);
     djui_interactable_create(base, djui_button_update_style);
     button->style = 0;
@@ -73,7 +73,7 @@ struct DjuiButton* djui_button_create(struct DjuiBase* parent, const char* messa
     button->text = text;
 
     djui_base_set_size_type(base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
-    djui_base_set_size(base, 1.0f, configDjuiThemeCenter ? 50 : 64);
+    djui_base_set_size(base, 1.0f, DJUI_BUTTON_HEIGHT);
     djui_interactable_hook_click(base, on_click);
     button->style = style;
     djui_button_update_style(base);
@@ -83,14 +83,14 @@ struct DjuiButton* djui_button_create(struct DjuiBase* parent, const char* messa
 
 struct DjuiButton* djui_button_left_create(struct DjuiBase* parent, const char* message, enum DjuiButtonStyle style, void (*on_click)(struct DjuiBase*)) {
     struct DjuiButton* button = djui_button_create(parent, message, style, on_click);
-    djui_base_set_size(&button->base, 0.485f, 64);
+    djui_base_set_size(&button->base, 0.485f, DJUI_BUTTON_HEIGHT);
     djui_base_set_alignment(&button->base, DJUI_HALIGN_LEFT, DJUI_VALIGN_TOP);
     return button;
 }
 
 struct DjuiButton* djui_button_right_create(struct DjuiBase* parent, const char* message, enum DjuiButtonStyle style, void (*on_click)(struct DjuiBase*)) {
     struct DjuiButton* button = djui_button_create(parent, message, style, on_click);
-    djui_base_set_size(&button->base, 0.485f, 64);
+    djui_base_set_size(&button->base, 0.485f, DJUI_BUTTON_HEIGHT);
     djui_base_set_alignment(&button->base, DJUI_HALIGN_RIGHT, DJUI_VALIGN_TOP);
     return button;
 }

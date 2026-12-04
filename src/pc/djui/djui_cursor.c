@@ -40,13 +40,45 @@ void djui_cursor_set_visible(bool visible) {
     sSavedMouseY = mouse_window_y;
 }
 
+// The part of a base that can actually be seen: its rect cut by the parent's
+// clip. Elements scrolled out of a panel body keep their position, so without
+// this they could still be hit through the header or footer.
+static bool djui_cursor_get_hit_rect(struct DjuiBase* base, struct DjuiBaseRect* out) {
+    struct DjuiBaseRect* elem = &base->elem;
+    f32 x1 = elem->x;
+    f32 y1 = elem->y;
+    f32 x2 = elem->x + elem->width;
+    f32 y2 = elem->y + elem->height;
+    if (base->parent != NULL) {
+        struct DjuiBaseRect* clip = &base->parent->clip;
+        x1 = fmax(x1, clip->x);
+        y1 = fmax(y1, clip->y);
+        x2 = fmin(x2, clip->x + clip->width);
+        y2 = fmin(y2, clip->y + clip->height);
+    }
+    out->x = x1;
+    out->y = y1;
+    out->width = x2 - x1;
+    out->height = y2 - y1;
+    return out->width > 0 && out->height > 0;
+}
+
 bool djui_cursor_inside_base(struct DjuiBase* base) {
-    struct DjuiBaseRect* clip = &base->elem;
-    if (gCursorX < clip->x)                { return false; }
-    if (gCursorX > clip->x + clip->width)  { return false; }
-    if (gCursorY < clip->y)                { return false; }
-    if (gCursorY > clip->y + clip->height) { return false; }
+    struct DjuiBaseRect clip;
+    if (!djui_cursor_get_hit_rect(base, &clip)) { return false; }
+    if (gCursorX < clip.x)               { return false; }
+    if (gCursorX > clip.x + clip.width)  { return false; }
+    if (gCursorY < clip.y)               { return false; }
+    if (gCursorY > clip.y + clip.height) { return false; }
     return true;
+}
+
+f32 djui_cursor_distance_to_base(struct DjuiBase* base) {
+    struct DjuiBaseRect rect;
+    if (!djui_cursor_get_hit_rect(base, &rect)) { return 1e9f; }
+    f32 dx = fmax(fmax(rect.x - gCursorX, 0), gCursorX - (rect.x + rect.width));
+    f32 dy = fmax(fmax(rect.y - gCursorY, 0), gCursorY - (rect.y + rect.height));
+    return sqrtf(dx * dx + dy * dy);
 }
 
 static void djui_cursor_base_hover_location(struct DjuiBase* base, f32* x, f32* y) {
@@ -54,6 +86,11 @@ static void djui_cursor_base_hover_location(struct DjuiBase* base, f32* x, f32* 
 }
 
 void djui_cursor_input_controlled_center(struct DjuiBase* base) {
+    // touch has no cursor: don't highlight an element nobody pointed at
+    if (djui_input_using_touch()) {
+        sInputControlledBase = NULL;
+        return;
+    }
     if (!sCursorMouseControlled && (!base || (base && base->interactable && base->interactable->enabled))) {
         sInputControlledBase = base;
         djui_cursor_set_visible(base != NULL);
@@ -113,12 +150,52 @@ static void djui_cursor_move_check(s8 xDir, s8 yDir, struct DjuiBase** pick, str
 void djui_cursor_move(s8 xDir, s8 yDir) {
     if (xDir == 0 && yDir == 0) { return; }
 
+    // moving the navigation cursor means keys/gamepad are in control now
+    enum DjuiInputDevice device = djui_input_last_device();
+    if (device == DJUI_INPUT_MOUSE || device == DJUI_INPUT_TOUCH) {
+        djui_input_set_last_device(DJUI_INPUT_GAMEPAD);
+    }
+
     struct DjuiBase* pick = NULL;
     djui_cursor_move_check(xDir, yDir, &pick, &gDjuiRoot->base);
     if (pick != NULL) {
         sCursorMouseControlled = false;
         djui_cursor_input_controlled_center(pick);
     }
+}
+
+static void djui_cursor_collect_sequential(struct DjuiBase* base, struct DjuiBase** list, s32* count, s32 max) {
+    if (!base->visible || !base->enabled) { return; }
+    if (base->interactable != NULL && base->interactable->enabled && *count < max) {
+        list[(*count)++] = base;
+    }
+    struct DjuiBaseChild* child = base->child;
+    while (child != NULL) {
+        djui_cursor_collect_sequential(child->base, list, count, max);
+        child = child->next;
+    }
+}
+
+void djui_cursor_move_sequential(s32 dir) {
+    struct DjuiThreePanel* panel = djui_panel_get_active();
+    struct DjuiBase* scope = (panel != NULL) ? &panel->base : &gDjuiRoot->base;
+
+    #define SEQUENTIAL_MAX 512
+    struct DjuiBase* list[SEQUENTIAL_MAX];
+    s32 count = 0;
+    djui_cursor_collect_sequential(scope, list, &count, SEQUENTIAL_MAX);
+    if (count == 0) { return; }
+
+    struct DjuiBase* current = (sInputControlledBase != NULL) ? sInputControlledBase : gDjuiHovered;
+    s32 index = -1;
+    for (s32 i = 0; i < count; i++) {
+        if (list[i] == current) { index = i; break; }
+    }
+
+    s32 next = (index < 0) ? ((dir > 0) ? 0 : count - 1) : ((index + dir + count) % count);
+    sCursorMouseControlled = false;
+    djui_cursor_input_controlled_center(list[next]);
+    #undef SEQUENTIAL_MAX
 }
 
 static void djui_cursor_update_position(void) {
@@ -131,27 +208,28 @@ static void djui_cursor_update_position(void) {
 
     controller_mouse_read_window();
 
-    // check if mouse is in control again
-    static bool sFirstUpdate = true;
-    if (sFirstUpdate) {
-        sFirstUpdate = false;
-        sCursorMouseControlled = false;
-        sSavedMouseX = mouse_window_x;
-        sSavedMouseY = mouse_window_y;
-    } else if (!sCursorMouseControlled || (sMouseCursor && !sMouseCursor->base.visible)) {
-        f32 dist = sqrtf(powf(mouse_window_x - sSavedMouseX, 2) + powf(mouse_window_y - sSavedMouseY, 2));
-        if (dist > 5) {
+    // whoever used an input last controls the cursor (see djui_input)
+    enum DjuiInputDevice device = djui_input_last_device();
+    if (device == DJUI_INPUT_MOUSE) {
+        if (!sCursorMouseControlled || !sMouseCursor->base.visible) {
             sCursorMouseControlled = true;
             djui_cursor_set_visible(true);
         }
-    }
-
-    // update mouse cursor
-    if (sCursorMouseControlled) {
         gCursorX = mouse_window_x / djui_gfx_get_scale();
         gCursorY = mouse_window_y / djui_gfx_get_scale();
-    } else if (sInputControlledBase != NULL) {
-        djui_cursor_base_hover_location(sInputControlledBase, &gCursorX, &gCursorY);
+    } else if (device == DJUI_INPUT_TOUCH) {
+        // no cursor for fingers, the position comes from the touch events
+        sCursorMouseControlled = false;
+        sInputControlledBase = NULL;
+        if (sMouseCursor->base.visible) { djui_cursor_set_visible(false); }
+    } else {
+        if (sCursorMouseControlled) {
+            sCursorMouseControlled = false;
+            djui_cursor_set_visible(sInputControlledBase != NULL);
+        }
+        if (sInputControlledBase != NULL) {
+            djui_cursor_base_hover_location(sInputControlledBase, &gCursorX, &gCursorY);
+        }
     }
 
     // set cursor position

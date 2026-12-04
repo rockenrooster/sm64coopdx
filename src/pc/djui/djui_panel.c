@@ -15,6 +15,12 @@
 static struct DjuiPanel* sPanelList = NULL;
 static struct DjuiPanel* sPanelRemoving = NULL;
 static f32 sMoveAmount = 0;
+static f64 sMoveLastUpdate = 0;
+
+// how long a panel slide takes, in seconds. Kept short so menus feel instant.
+#define DJUI_PANEL_TRANSITION_TIME 0.12f
+
+static void djui_panel_finish_transition(void);
 
 bool gDjuiPanelDisableBack = false;
 
@@ -43,6 +49,8 @@ static struct DjuiBase* djui_panel_find_first_interactable(struct DjuiBaseChild*
 }
 
 struct DjuiPanel* djui_panel_add(struct DjuiBase* caller, struct DjuiThreePanel* threePanel, struct DjuiBase* defaultElementBase) {
+    // opening a menu while the previous one is still sliding away completes that slide first
+    if (sPanelRemoving != NULL) { djui_panel_finish_transition(); }
     if (sPanelRemoving != NULL) { return NULL; }
     struct DjuiBase* panelBase = &threePanel->base;
     bool firstPanel = (sPanelList == NULL);
@@ -91,6 +99,7 @@ struct DjuiPanel* djui_panel_add(struct DjuiBase* caller, struct DjuiThreePanel*
 
     // reset move amount
     sMoveAmount = 0;
+    sMoveLastUpdate = clock_elapsed_f64();
 
     if (firstPanel) {
         djui_base_set_location(panelBase, 0, 0);
@@ -104,6 +113,8 @@ struct DjuiPanel* djui_panel_add(struct DjuiBase* caller, struct DjuiThreePanel*
 }
 
 void djui_panel_back(void) {
+    // pressing back repeatedly shouldn't be dropped while a slide is running
+    if (sPanelRemoving != NULL) { djui_panel_finish_transition(); }
     if (sPanelRemoving != NULL) { return; }
     if (sPanelList == NULL) { return; }
     if (gDjuiPanelDisableBack) { return; }
@@ -134,6 +145,7 @@ void djui_panel_back(void) {
 
     // reset move amount
     sMoveAmount = 0;
+    sMoveLastUpdate = clock_elapsed_f64();
 
     // set new active as visible
     djui_base_set_visible(sPanelList->base, true);
@@ -161,8 +173,13 @@ void djui_panel_update(void) {
         return;
     }
 
-    extern u8 gRenderingInterpolated;
-    sMoveAmount += (gRenderingInterpolated ? 1.0f : 2.0f) * (moveMax / 10.0f);
+    // advance by real time so the slide takes the same time at any framerate
+    f64 now = clock_elapsed_f64();
+    f32 dt = (f32)(now - sMoveLastUpdate);
+    sMoveLastUpdate = now;
+    if (dt < 0) { dt = 0; }
+    if (dt > 0.05f) { dt = 0.05f; }
+    sMoveAmount += moveMax * (dt / DJUI_PANEL_TRANSITION_TIME);
     if (sMoveAmount >= moveMax) {
         sMoveAmount = moveMax;
         if (parentBase != NULL) {
@@ -196,6 +213,13 @@ void djui_panel_update(void) {
         activeBase->y.value = moveMax * smooth_step(0, moveMax, sMoveAmount) - moveMax;
         parentBase->y.value = activeBase->y.value + moveMax;
     }
+}
+
+static void djui_panel_finish_transition(void) {
+    if (sPanelList == NULL) { return; }
+    sMoveAmount = DJUI_PANEL_MOVE_MAX - 0.0001f;
+    sMoveLastUpdate = clock_elapsed_f64() - 1.0;
+    djui_panel_update();
 }
 
 extern bool gDjuiShuttingDown;

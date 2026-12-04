@@ -8,8 +8,8 @@ extern ALIGNED8 u8 texture_selectionbox_forward_icon[];
 static void djui_selectionbox_update_style(struct DjuiBase* base) {
     struct DjuiSelectionbox* selectionbox = (struct DjuiSelectionbox*)base;
     struct DjuiTheme* theme = gDjuiThemes[configDjuiTheme];
-    f32 x = selectionbox->rect->base.elem.x;
-    bool activeRegion = (gCursorX >= x);
+    // the whole row is clickable, so it highlights as a whole
+    bool activeRegion = true;
 
     if (!selectionbox->base.enabled) {
         struct DjuiSelectionbox* selectionbox = (struct DjuiSelectionbox*)base;
@@ -21,7 +21,7 @@ static void djui_selectionbox_update_style(struct DjuiBase* base) {
         djui_base_set_color(&selectionbox->rect->base, rc.r, rc.g, rc.b, rc.a);
         djui_base_set_color(&selectionbox->rectText->base, tc.r, tc.g, tc.b, tc.a);
 
-        djui_base_set_location(&selectionbox->rectText->base, 0.0f, 3.0f);
+        djui_base_set_location(&selectionbox->rectText->base, 0.0f, 0.0f);
         djui_base_set_color(&selectionbox->rectImage->base, tc.r, tc.g, tc.b, tc.a);
         djui_base_set_color(&selectionbox->rectImage2->base, tc.r, tc.g, tc.b, tc.a);
         djui_base_set_color(&selectionbox->text->base, 220, 220, 220, 255);
@@ -32,7 +32,7 @@ static void djui_selectionbox_update_style(struct DjuiBase* base) {
         djui_base_set_border_color(&selectionbox->rect->base, bc.r, bc.g, bc.b, bc.a);
         djui_base_set_color(&selectionbox->rect->base, rc.r, rc.g, rc.b, rc.a);
 
-        djui_base_set_location(&selectionbox->rectText->base, 0.5f, 3.5f);
+        djui_base_set_location(&selectionbox->rectText->base, 0.5f, 0.5f);
         djui_base_set_color(&selectionbox->text->base, 220, 220, 220, 255);
     } else if (gDjuiHovered == base && activeRegion) {
         struct DjuiColor bc = theme->interactables.hoveredBorderColor;
@@ -41,7 +41,7 @@ static void djui_selectionbox_update_style(struct DjuiBase* base) {
         djui_base_set_border_color(&selectionbox->rect->base, bc.r, bc.g, bc.b, bc.a);
         djui_base_set_color(&selectionbox->rect->base, rc.r, rc.g, rc.b, rc.a);
 
-        djui_base_set_location(&selectionbox->rectText->base, -1.0f, 2.0f);
+        djui_base_set_location(&selectionbox->rectText->base, -1.0f, -1.0f);
         djui_base_set_color(&selectionbox->text->base, 220, 220, 220, 255);
     } else {
         struct DjuiSelectionbox* selectionbox = (struct DjuiSelectionbox*)base;
@@ -53,7 +53,7 @@ static void djui_selectionbox_update_style(struct DjuiBase* base) {
         djui_base_set_color(&selectionbox->rect->base, rc.r, rc.g, rc.b, rc.a);
         djui_base_set_color(&selectionbox->rectText->base, tc.r, tc.g, tc.b, tc.a);
 
-        djui_base_set_location(&selectionbox->rectText->base, 0.0f, 3.0f);
+        djui_base_set_location(&selectionbox->rectText->base, 0.0f, 0.0f);
         djui_base_set_color(&selectionbox->rectImage->base, tc.r, tc.g, tc.b, tc.a);
         djui_base_set_color(&selectionbox->rectImage2->base, tc.r, tc.g, tc.b, tc.a);
         djui_base_set_color(&selectionbox->text->base, 220, 220, 220, 255);
@@ -72,21 +72,35 @@ void djui_selectionbox_update_value(struct DjuiBase* base) {
     djui_text_set_text(selectionbox->rectText, selectionbox->choices[*selectionbox->value]);
 }
 
-static void djui_selectionbox_on_cursor_down_begin(struct DjuiBase* base, UNUSED bool inputCursor) {
+static void djui_selectionbox_step(struct DjuiBase* base, s32 dir) {
+    struct DjuiSelectionbox* selectionbox = (struct DjuiSelectionbox*)base;
+    if (selectionbox->choiceCount == 0) { return; }
+    s32 value = (s32)*selectionbox->value + ((dir > 0) ? 1 : -1);
+    if (value < 0) { value = selectionbox->choiceCount - 1; }
+    if (value >= selectionbox->choiceCount) { value = 0; }
+    *selectionbox->value = value;
+    djui_selectionbox_update_value(base);
+    if (base->interactable != NULL && base->interactable->on_value_change != NULL) {
+        base->interactable->on_value_change(base);
+    }
+}
+
+// changes on click (release) so starting a touch scroll on the box doesn't change it.
+// The right half of the value box goes forward, the left half goes back.
+static void djui_selectionbox_on_click(struct DjuiBase* base) {
     struct DjuiSelectionbox* selectionbox = (struct DjuiSelectionbox*)base;
     f32 x = selectionbox->rect->base.elem.x;
     if (gCursorX >= x) {
-        if ((gCursorX - x) / selectionbox->rect->base.elem.width > 0.5f) {
-            *selectionbox->value = (*selectionbox->value + 1) % selectionbox->choiceCount;
-        } else {
-            s32 value = *selectionbox->value - 1;
-            *selectionbox->value = value < 0 ? selectionbox->choiceCount - 1 : value;
-        }
-        djui_selectionbox_update_value(base);
-        if (base != NULL && base->interactable != NULL && base->interactable->on_value_change != NULL) {
-            base->interactable->on_value_change(base);
-        }
+        bool forward = (gCursorX - x) / selectionbox->rect->base.elem.width > 0.5f;
+        djui_selectionbox_step(base, forward ? 1 : -1);
+    } else {
+        // tapping the label cycles forward, which is what most people expect on touch
+        djui_selectionbox_step(base, 1);
     }
+}
+
+static void djui_selectionbox_on_step(struct DjuiBase* base, s32 dir, UNUSED u32 repeats) {
+    djui_selectionbox_step(base, dir);
 }
 
 
@@ -118,13 +132,14 @@ struct DjuiSelectionbox* djui_selectionbox_create(struct DjuiBase* parent, const
 
     djui_base_init(parent, base, NULL, djui_selectionbox_destroy);
     djui_interactable_create(base, djui_selectionbox_update_style);
-    djui_interactable_hook_cursor_down(base, djui_selectionbox_on_cursor_down_begin, NULL, NULL);
+    djui_interactable_hook_click(base, djui_selectionbox_on_click);
+    djui_interactable_hook_step(base, djui_selectionbox_on_step);
 
     struct DjuiText* text = djui_text_create(&selectionbox->base, message);
     djui_base_set_alignment(&text->base, DJUI_HALIGN_LEFT, DJUI_VALIGN_CENTER);
     djui_base_set_size_type(&text->base, DJUI_SVT_RELATIVE, DJUI_SVT_RELATIVE);
     djui_base_set_size(&text->base, 0.6f, 1.0f);
-    djui_text_set_alignment(text, DJUI_HALIGN_LEFT, DJUI_VALIGN_BOTTOM);
+    djui_text_set_alignment(text, DJUI_HALIGN_LEFT, DJUI_VALIGN_CENTER);
     djui_text_set_drop_shadow(text, 64, 64, 64, 100);
     selectionbox->text = text;
 
@@ -141,7 +156,7 @@ struct DjuiSelectionbox* djui_selectionbox_create(struct DjuiBase* parent, const
     djui_base_set_alignment(&rectText->base, DJUI_HALIGN_LEFT, DJUI_VALIGN_CENTER);
     djui_base_set_size_type(&rectText->base, DJUI_SVT_RELATIVE, DJUI_SVT_RELATIVE);
     djui_base_set_size(&rectText->base, 1.0f, 1.0f);
-    djui_text_set_alignment(rectText, DJUI_HALIGN_CENTER, DJUI_VALIGN_BOTTOM);
+    djui_text_set_alignment(rectText, DJUI_HALIGN_CENTER, DJUI_VALIGN_CENTER);
     djui_text_set_drop_shadow(rectText, 64, 64, 64, 100);
     selectionbox->rectText = rectText;
 
@@ -162,7 +177,7 @@ struct DjuiSelectionbox* djui_selectionbox_create(struct DjuiBase* parent, const
     base->get_cursor_hover_location = djui_selectionbox_get_cursor_hover_location;
 
     djui_base_set_size_type(base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
-    djui_base_set_size(base, 1.0f, 32);
+    djui_base_set_size(base, 1.0f, DJUI_ROW_HEIGHT);
     djui_interactable_hook_value_change(base, on_value_change);
 
     return selectionbox;

@@ -66,7 +66,7 @@ void djui_paginated_calculate_height(struct DjuiPaginated* paginated) {
     s32 count = 0;
 
     if (paginated->showMaxCount) {
-        height = paginated->showCount * (32 + paginated->layout->margin.value);
+        height = paginated->showCount * (DJUI_ROW_HEIGHT + paginated->layout->margin.value);
         count = paginated->showCount + 1;
     } else {
         while (dbc != NULL) {
@@ -167,7 +167,7 @@ struct DjuiPaginated* djui_paginated_create(struct DjuiBase* parent, u32 showCou
     sPrevButton = djui_button_create(&paginated->base, "<", DJUI_BUTTON_STYLE_NORMAL, djui_paginated_prev);
     djui_base_set_alignment(&sPrevButton->base, DJUI_HALIGN_LEFT, DJUI_VALIGN_BOTTOM);
     djui_base_set_size_type(&sPrevButton->base, DJUI_SVT_ABSOLUTE, DJUI_SVT_ABSOLUTE);
-    djui_base_set_size(&sPrevButton->base, 128, 32);
+    djui_base_set_size(&sPrevButton->base, 128, DJUI_ROW_HEIGHT);
     djui_base_set_enabled(&sPrevButton->base, false);
     paginated->prevButton = sPrevButton;
 
@@ -182,7 +182,7 @@ struct DjuiPaginated* djui_paginated_create(struct DjuiBase* parent, u32 showCou
     sNextButton = djui_button_create(&paginated->base, ">", DJUI_BUTTON_STYLE_NORMAL, djui_paginated_next);
     djui_base_set_alignment(&sNextButton->base, DJUI_HALIGN_RIGHT, DJUI_VALIGN_BOTTOM);
     djui_base_set_size_type(&sNextButton->base, DJUI_SVT_ABSOLUTE, DJUI_SVT_ABSOLUTE);
-    djui_base_set_size(&sNextButton->base, 128, 32);
+    djui_base_set_size(&sNextButton->base, 128, DJUI_ROW_HEIGHT);
     paginated->nextButton = sNextButton;
 
     djui_paginated_update_page_buttons(paginated);

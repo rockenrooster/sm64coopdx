@@ -79,18 +79,19 @@ static void djui_panel_mod_menu_mod_create_element(struct DjuiBase* parent, int 
             break;
         }
         case MOD_MENU_ELEMENT_INPUTBOX: {
-            struct DjuiRect* rect = djui_rect_container_create(parent, 32);
+            struct DjuiRect* rect = djui_rect_container_create(parent, DJUI_ROW_HEIGHT);
             {
                 struct DjuiText* text1 = djui_text_create(&rect->base, hooked->name);
                 djui_base_set_size_type(&text1->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
                 djui_base_set_color(&text1->base, 220, 220, 220, 255);
                 djui_base_set_size(&text1->base, 0.585f, 64);
+                djui_base_set_location(&text1->base, 0, DJUI_ROW_LABEL_OFFSET);
                 djui_base_set_alignment(&text1->base, DJUI_HALIGN_LEFT, DJUI_VALIGN_TOP);
                 djui_text_set_drop_shadow(text1, 64, 64, 64, 100);
 
                 struct DjuiInputbox* inputbox = djui_inputbox_create(&rect->base, hooked->length);
                 djui_base_set_size_type(&inputbox->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
-                djui_base_set_size(&inputbox->base, 0.45f, 32);
+                djui_base_set_size(&inputbox->base, 0.45f, DJUI_ROW_HEIGHT);
                 djui_base_set_alignment(&inputbox->base, DJUI_HALIGN_RIGHT, DJUI_VALIGN_TOP);
                 djui_inputbox_set_text(inputbox, hooked->stringValue);
                 djui_interactable_hook_value_change(&inputbox->base, djui_panel_mod_menu_mod_inputbox);

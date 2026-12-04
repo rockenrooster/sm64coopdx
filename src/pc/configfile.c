@@ -284,6 +284,7 @@ unsigned int configDjuiScale                      = 3;
 #else
 unsigned int configDjuiScale                      = 0;
 #endif
+unsigned int configDjuiTouchLayout                = 0; // DJUI_TOUCH_LAYOUT_AUTO
 // other
 unsigned int configRulesVersion                   = 0;
 bool         configHideSocketWarning              = false;
@@ -480,6 +481,7 @@ static const struct ConfigOption options[] = {
     {.name = "djui_theme_gradients",           .type = CONFIG_TYPE_BOOL,   .boolValue   = &configDjuiThemeGradients},
     {.name = "djui_theme_font",                .type = CONFIG_TYPE_UINT,   .uintValue   = &configDjuiThemeFont},
     {.name = "djui_scale",                     .type = CONFIG_TYPE_UINT,   .uintValue   = &configDjuiScale},
+    {.name = "djui_touch_layout",              .type = CONFIG_TYPE_UINT,   .uintValue   = &configDjuiTouchLayout},
     // other
     {.name = "rules_version",                  .type = CONFIG_TYPE_UINT,   .uintValue   = &configRulesVersion},
     {.name = "hide_socket_warning",            .type = CONFIG_TYPE_BOOL,   .boolValue   = &configHideSocketWarning},
@@ -927,6 +929,7 @@ NEXT_OPTION:
 
     if (configDjuiTheme >= DJUI_THEME_MAX) { configDjuiTheme = 0; }
     if (configDjuiScale >= 5) { configDjuiScale = 0; }
+    if (configDjuiTouchLayout >= 3) { configDjuiTouchLayout = 0; }
 
     if (gCLIOpts.fullscreen == 1) {
         configWindow.fullscreen = true;

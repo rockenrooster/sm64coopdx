@@ -8,6 +8,8 @@
 #include "game/ingame_menu.h"
 
 #include "djui_types.h"
+#include "djui_input.h"
+#include "djui_metrics.h"
 #include "djui_font.h"
 #include "djui_theme.h"
 #include "djui_gfx.h"
