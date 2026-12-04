@@ -117,8 +117,8 @@ static struct {
     LightmapCB lightmap_cb_data;
 
     struct ShaderProgramD3D11 shader_program_pool[CC_MAX_SHADERS];
-    uint8_t shader_program_pool_size;
-    uint8_t shader_program_pool_index;
+    uint16_t shader_program_pool_size;
+    uint16_t shader_program_pool_index;
 
     std::vector<struct TextureData> textures;
     int current_tile;

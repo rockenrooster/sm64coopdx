@@ -59,6 +59,7 @@
 #include "pc/mods/mods.h"
 
 #include "debug_context.h"
+#include "perf_stats.h"
 #include "menu/intro_geo.h"
 
 #include "gfx_dimensions.h"
@@ -91,6 +92,10 @@ s8 gShowDebugText;
 
 s32 gRumblePakPfs;
 u32 gNumVblanks = 0;
+
+static bool gGfxAbTest = false;
+extern bool gGfxLegacy;
+extern void gfx_ab_test_frame(Gfx *commands);
 
 u8 gRenderingInterpolated = 0;
 f32 gRenderingDelta = 0;
@@ -299,10 +304,22 @@ void produce_interpolation_frames_and_delay(void) {
         gRenderingDelta = delta;
 
         gfx_start_frame();
+        uint64_t perfT0 = gPerfStats ? perf_now_ns() : 0;
         if (!gSkipInterpolationTitleScreen) { patch_interpolations(delta); }
+        if (gGfxAbTest && gGameInited && (sDrawnFrames % 60) == 30) { gfx_ab_test_frame((Gfx *)gGfxSPTask->task.t.data_ptr); }
+        uint64_t perfT1 = gPerfStats ? perf_now_ns() : 0;
         send_display_list(gGfxSPTask);
+        uint64_t perfT2 = gPerfStats ? perf_now_ns() : 0;
         gfx_end_frame_render();
+        uint64_t perfT3 = gPerfStats ? perf_now_ns() : 0;
         gfx_display_frame();
+        if (gPerfStats) {
+            perf_stats_add(PERF_INTERP, perfT1 - perfT0);
+            perf_stats_add(PERF_GFX, perfT2 - perfT1);
+            perf_stats_add(PERF_FLUSH, perfT3 - perfT2);
+            perf_stats_add(PERF_SWAP, perf_now_ns() - perfT3);
+            perf_stats_frame_end();
+        }
 
         // delay if our framerate is capped
         if (shouldDelay) {
@@ -387,18 +404,24 @@ void *audio_thread(UNUSED void *arg) {
     return NULL;
 }
 
+#define PERF_CTX_EXTENT(_perf, _ctx, _f) { \
+    uint64_t _perf_t0 = gPerfStats ? perf_now_ns() : 0; \
+    CTX_EXTENT(_ctx, _f); \
+    if (gPerfStats) { perf_stats_add(_perf, perf_now_ns() - _perf_t0); } \
+}
+
 void produce_one_frame(void) {
-    CTX_EXTENT(CTX_NETWORK, network_update);
+    PERF_CTX_EXTENT(PERF_NETWORK, CTX_NETWORK, network_update);
 
     CTX_EXTENT(CTX_INTERP, patch_interpolations_before);
 
-    CTX_EXTENT(CTX_GAME_LOOP, game_loop_one_iteration);
+    PERF_CTX_EXTENT(PERF_GAME, CTX_GAME_LOOP, game_loop_one_iteration);
 
-    CTX_EXTENT(CTX_SMLUA, smlua_update);
+    PERF_CTX_EXTENT(PERF_LUA, CTX_SMLUA, smlua_update);
 
     // If we aren't threaded
     if (gAudioThread.state == INVALID) {
-        CTX_EXTENT(CTX_AUDIO, buffer_audio);
+        PERF_CTX_EXTENT(PERF_AUDIO, CTX_AUDIO, buffer_audio);
     }
 
     CTX_EXTENT(CTX_RENDER, produce_interpolation_frames_and_delay);
@@ -530,6 +553,10 @@ int main(int argc, char *argv[]) {
 
     // handle terminal arguments
     if (!parse_cli_opts(argc, argv)) { return 0; }
+
+    perf_stats_init();
+    gGfxAbTest = getenv("SM64_AB") && getenv("SM64_AB")[0] == '1';
+    gGfxLegacy = getenv("SM64_GFX_LEGACY") && getenv("SM64_GFX_LEGACY")[0] == '1';
 
 #ifdef TARGET_ANDROID
     // On Android, always skip the main menu and host immediately, as if the user

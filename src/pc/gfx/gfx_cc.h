@@ -79,6 +79,8 @@ struct CombineMode {
             uint8_t use_2cycle     : 1;
             uint8_t light_map      : 1;
             uint8_t world_geometry : 1;
+            uint8_t three_point    : 1; // textures sampled with the 3-point filter (spec programs)
+            uint8_t spec           : 1; // program specialized at compile time (no per-pixel filter/flag branches)
         };
         uint32_t flags;
     };
@@ -87,7 +89,7 @@ struct CombineMode {
 #pragma pack()
 
 #define SHADER_CMD_LENGTH 16
-#define CC_MAX_SHADERS 64
+#define CC_MAX_SHADERS 512 // 64 overflowed in normal play: evicted programs were rebuilt (and leaked)
 
 struct ColorCombiner {
     struct CombineMode cm;

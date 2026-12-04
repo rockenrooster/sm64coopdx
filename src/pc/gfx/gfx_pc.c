@@ -29,6 +29,7 @@
 #include "pc/configfile.h"
 #include "pc/debug_context.h"
 #include "pc/pc_main.h"
+#include "pc/perf_stats.h"
 #include "pc/platform.h"
 
 #include "pc/fs/fs.h"
@@ -45,8 +46,8 @@ u8 gGfxPcResetTex1 = 0;
 
 static struct TextureCache gfx_texture_cache = { 0 };
 static struct ColorCombiner color_combiner_pool[CC_MAX_SHADERS] = { 0 };
-static uint8_t color_combiner_pool_size = 0;
-static uint8_t color_combiner_pool_index = 0;
+static uint16_t color_combiner_pool_size = 0;
+static uint16_t color_combiner_pool_index = 0;
 
 struct RSP {
     ALIGNED16 Mat4 MP_matrix;
@@ -119,6 +120,9 @@ static size_t buf_vbo_num_tris = 0;
 static struct GfxWindowManagerAPI *gfx_wapi = NULL;
 static struct GfxRenderingAPI *gfx_rapi = NULL;
 
+static bool sZIsFrom0To1 = false;
+static float sU8ToF[256]; // i / 255.0f: the per-vertex color conversions without a divide each
+
 static f32 sDepthZAdd = 0;
 static f32 sDepthZMult = 1;
 static f32 sDepthZSub = 0;
@@ -144,6 +148,7 @@ f32 gDefaultShaderFlagValues[SHADER_FLAG_MAX] = {
 };
 f32 gShaderFlagValues[SHADER_FLAG_MAX] = { 0 };
 bool gShaderFlagsEnabled = true;
+static bool sShaderFlagsActive = false; // any gShaderFlags set this frame
 
 // need inverse camera matrix to compute world space for lighting engine
 static Mat4 sInverseCameraMatrix;
@@ -185,6 +190,9 @@ void ext_gfx_run_dl(Gfx* cmd);
 
 static void gfx_flush(void) {
     if (buf_vbo_len > 0) {
+        gPerfCounters.draws++;
+        gPerfCounters.tris += buf_vbo_num_tris;
+        gPerfCounters.bytes += buf_vbo_len * sizeof(float);
         gfx_rapi->draw_triangles(buf_vbo, buf_vbo_len, buf_vbo_num_tris);
         buf_vbo_len = 0;
         buf_vbo_num_tris = 0;
@@ -229,6 +237,7 @@ static struct ShaderProgram *gfx_lookup_or_create_shader_program(struct ColorCom
     if (prg == NULL) {
         gfx_rapi->unload_shader(rendering_state.shader_program);
         prg = gfx_rapi->create_and_load_new_shader(cc);
+        gPerfCounters.shader_compiles++;
         rendering_state.shader_program = prg;
     }
     return prg;
@@ -321,8 +330,21 @@ static struct ColorCombiner *gfx_lookup_or_create_color_combiner(struct CombineM
     return prev_combiner = comb;
 }
 
+// last texture imported (bound) per tile; valid while epoch == sTexImportEpoch
+struct TexImportMemo {
+    const uint8_t *addr;
+    uint8_t fmt, siz;
+    uint32_t epoch;
+};
+static struct TexImportMemo sTexImportMemo[2];
+static uint32_t sTexImportEpoch = 1;
+
+// Test switch: true = the renderer's old code paths (SM64_GFX_LEGACY=1, or per frame in the A/B test)
+bool gGfxLegacy = false;
+
 void gfx_texture_cache_clear(void) {
     memset(&gfx_texture_cache, 0, sizeof(gfx_texture_cache));
+    sTexImportEpoch++;
 }
 
 static bool gfx_texture_cache_lookup(int tile, struct TextureHashmapNode **n, const uint8_t *orig_addr, uint32_t fmt, uint32_t siz) {
@@ -591,6 +613,7 @@ static void import_texture(int tile) {
     if (gfx_texture_cache_lookup(tile, &rendering_state.textures[tile], rdp.loaded_texture[tile].addr, fmt, siz)) {
         return;
     }
+    gPerfCounters.tex_uploads++;
 
     // the texture data is actual texture data
     //int t0 = get_time();
@@ -791,6 +814,42 @@ static void OPTIMIZE_O3 gfx_sp_vertex(size_t n_vertices, size_t dest_index, cons
     __m128 mat3 = _mm_load_ps(rsp.MP_matrix[3]);
 #endif
 
+    // loop invariants (the le_* getters are calls into another file)
+    const enum LEMode leMode = le_get_mode();
+    const bool leEnabled = le_is_enabled();
+    // are we on affect all shaded surfaces mode and on a vertex colorable surface
+    const bool affectAllVertexColored = (leMode == LE_MODE_AFFECT_ALL_SHADED_AND_COLORED && luaVertexColor);
+    float baseR = 0, baseG = 0, baseB = 0;
+    if ((rsp.geometry_mode & G_LIGHTING) && n_vertices > 0) {
+        if (rsp.lights_changed) {
+            bool applyLightingDir = !(rsp.geometry_mode & G_TEXTURE_GEN);
+            for (int32_t i = 0; i < rsp.current_num_lights - 1; i++) {
+                calculate_normal_dir(&rsp.current_lights[i], rsp.current_lights_coeffs[i], applyLightingDir);
+            }
+            static const Light_t lookat_x = {{0, 0, 0}, 0, {0, 0, 0}, 0, {0, 127, 0}, 0};
+            static const Light_t lookat_y = {{0, 0, 0}, 0, {0, 0, 0}, 0, {127, 0, 0}, 0};
+            calculate_normal_dir(&lookat_x, rsp.current_lookat_coeffs[0], applyLightingDir);
+            calculate_normal_dir(&lookat_y, rsp.current_lookat_coeffs[1], applyLightingDir);
+            rsp.lights_changed = false;
+        }
+
+        bool useShade = rsp.current_num_lights > 1 &&
+            rsp.current_lights[rsp.current_num_lights - 2].col[0] == 0 &&
+            rsp.current_lights[rsp.current_num_lights - 2].col[1] == 0 &&
+            rsp.current_lights[rsp.current_num_lights - 2].col[2] == 0;
+        if (gFullbright) {
+            int32_t shadeIndex = rsp.current_num_lights > 1 ? rsp.current_num_lights - (useShade ? 1 : 2) : 0;
+            baseR = rsp.current_lights[shadeIndex].col[0];
+            baseG = rsp.current_lights[shadeIndex].col[1];
+            baseB = rsp.current_lights[shadeIndex].col[2];
+        } else {
+            int32_t lightIndex = rsp.current_num_lights > 0 ? rsp.current_num_lights - 1 : 0;
+            baseR = rsp.current_lights[lightIndex].col[0] * globalLightCached[1][0];
+            baseG = rsp.current_lights[lightIndex].col[1] * globalLightCached[1][1];
+            baseB = rsp.current_lights[lightIndex].col[2] * globalLightCached[1][2];
+        }
+    }
+
     for (size_t i = 0; i < n_vertices; i++, dest_index++) {
         const Vtx_t *v = &vertices[i].v;
         const Vtx_tn *vn = &vertices[i].n;
@@ -818,40 +877,10 @@ static void OPTIMIZE_O3 gfx_sp_vertex(size_t n_vertices, size_t dest_index, cons
         short U = v->tc[0] * rsp.texture_scaling_factor.s >> 16;
         short V = v->tc[1] * rsp.texture_scaling_factor.t >> 16;
 
-        // are we on affect all shaded surfaces mode and on a vertex colorable surface
-        bool affectAllVertexColored = (le_get_mode() == LE_MODE_AFFECT_ALL_SHADED_AND_COLORED && luaVertexColor);
-
         if (rsp.geometry_mode & G_LIGHTING) {
-            if (rsp.lights_changed) {
-                bool applyLightingDir = !(rsp.geometry_mode & G_TEXTURE_GEN);
-                for (int32_t i = 0; i < rsp.current_num_lights - 1; i++) {
-                    calculate_normal_dir(&rsp.current_lights[i], rsp.current_lights_coeffs[i], applyLightingDir);
-                }
-                static const Light_t lookat_x = {{0, 0, 0}, 0, {0, 0, 0}, 0, {0, 127, 0}, 0};
-                static const Light_t lookat_y = {{0, 0, 0}, 0, {0, 0, 0}, 0, {127, 0, 0}, 0};
-                calculate_normal_dir(&lookat_x, rsp.current_lookat_coeffs[0], applyLightingDir);
-                calculate_normal_dir(&lookat_y, rsp.current_lookat_coeffs[1], applyLightingDir);
-                rsp.lights_changed = false;
-            }
-
-            bool useShade = rsp.current_num_lights > 1 &&
-                rsp.current_lights[rsp.current_num_lights - 2].col[0] == 0 &&
-                rsp.current_lights[rsp.current_num_lights - 2].col[1] == 0 &&
-                rsp.current_lights[rsp.current_num_lights - 2].col[2] == 0;
-            float r = 0;
-            float g = 0;
-            float b = 0;
-            if (gFullbright) {
-                int32_t shadeIndex = rsp.current_num_lights > 1 ? rsp.current_num_lights - (useShade ? 1 : 2) : 0;
-                r = rsp.current_lights[shadeIndex].col[0];
-                g = rsp.current_lights[shadeIndex].col[1];
-                b = rsp.current_lights[shadeIndex].col[2];
-            } else {
-                int32_t lightIndex = rsp.current_num_lights > 0 ? rsp.current_num_lights - 1 : 0;
-                r = rsp.current_lights[lightIndex].col[0] * globalLightCached[1][0];
-                g = rsp.current_lights[lightIndex].col[1] * globalLightCached[1][1];
-                b = rsp.current_lights[lightIndex].col[2] * globalLightCached[1][2];
-            }
+            float r = baseR;
+            float g = baseG;
+            float b = baseB;
 
             signed char nx = vn->n[0];
             signed char ny = vn->n[1];
@@ -948,7 +977,7 @@ static void OPTIMIZE_O3 gfx_sp_vertex(size_t n_vertices, size_t dest_index, cons
             }
 
             // if lighting engine is enabled and either we want to affect all shaded surfaces or the lighting engine geometry mode is on
-            if (le_is_enabled() && luaVertexColor && ((le_get_mode() != LE_MODE_AFFECT_ONLY_GEOMETRY_MODE) || (rsp.geometry_mode & G_LIGHTING_ENGINE_EXT))) {
+            if (leEnabled && luaVertexColor && ((leMode != LE_MODE_AFFECT_ONLY_GEOMETRY_MODE) || (rsp.geometry_mode & G_LIGHTING_ENGINE_EXT))) {
                 Color color = { gLEAmbientColor[0], gLEAmbientColor[1], gLEAmbientColor[2] };
 
                 Vec3f vpos    = { v->ob[0], v->ob[1], v->ob[2] };
@@ -968,7 +997,7 @@ static void OPTIMIZE_O3 gfx_sp_vertex(size_t n_vertices, size_t dest_index, cons
                 d->color.b *= color[2] / 255.0f;
             }
         // if lighting engine is enabled and we should affect all vertex colored surfaces or the lighting engine geometry mode is on
-        } else if (le_is_enabled() && !(rsp.geometry_mode & G_LIGHT_MAP_EXT) && (affectAllVertexColored || (rsp.geometry_mode & G_LIGHTING_ENGINE_EXT))) {
+        } else if (leEnabled && !(rsp.geometry_mode & G_LIGHT_MAP_EXT) && (affectAllVertexColored || (rsp.geometry_mode & G_LIGHTING_ENGINE_EXT))) {
             Color color = { gLEAmbientColor[0], gLEAmbientColor[1], gLEAmbientColor[2] };
 
             Vec3f vpos = { v->ob[0], v->ob[1], v->ob[2] };
@@ -1156,6 +1185,16 @@ static void OPTIMIZE_O3 gfx_sp_tri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t 
     cm->use_fog        = (rdp.other_mode_l >> 30)                       == G_BL_CLR_FOG;
     cm->light_map      = (rsp.geometry_mode & G_LIGHT_MAP_EXT)          == G_LIGHT_MAP_EXT;
     cm->world_geometry = gShaderFlagsEnabled && (v1->world_geometry && v2->world_geometry && v3->world_geometry);
+    if (!gGfxLegacy) {
+        // Specialized programs: the texture filter is compiled in, and the shader-flag effects
+        // (which do nothing while every flag is off, the default) only when a flag is on.
+        cm->spec = 1;
+        cm->three_point = configFiltering == 2 && (rdp.other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT;
+        cm->world_geometry &= sShaderFlagsActive;
+    } else {
+        cm->spec = 0;
+        cm->three_point = 0;
+    }
 
     if (cm->texture_edge) {
         cm->use_alpha = true;
@@ -1174,6 +1213,7 @@ static void OPTIMIZE_O3 gfx_sp_tri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t 
     struct ShaderProgram *prg = comb->prg;
     if (prg != rendering_state.shader_program) {
         gfx_flush();
+        gPerfCounters.programs++;
         gfx_rapi->unload_shader(rendering_state.shader_program);
         gfx_rapi->load_shader(prg);
         rendering_state.shader_program = prg;
@@ -1190,8 +1230,25 @@ static void OPTIMIZE_O3 gfx_sp_tri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t 
     for (int32_t i = 0; i < 2; i++) {
         if (used_textures[i]) {
             if (rdp.textures_changed[i]) {
-                gfx_flush();
-                import_texture(i);
+                // Display lists reload the same texture all the time (every coin, every
+                // tree...). Re-importing it binds the same GL texture, so skip the import
+                // and, above all, the flush (one draw call each) when nothing changed.
+                const uint8_t *addr = rdp.loaded_texture[i].addr;
+                uint8_t fmt = rdp.texture_tile[i].fmt;
+                uint8_t siz = rdp.texture_tile[i].siz;
+                struct TexImportMemo *memo = &sTexImportMemo[i];
+                if (addr == NULL || gGfxLegacy || memo->epoch != sTexImportEpoch || memo->addr != addr || memo->fmt != fmt || memo->siz != siz) {
+                    gfx_flush();
+                    uint32_t pool_pos = gfx_texture_cache.pool_pos;
+                    import_texture(i);
+                    if (gfx_texture_cache.pool_pos < pool_pos) {
+                        sTexImportEpoch++; // pool wrapped: slots (and bound GL textures) were reused
+                    }
+                    memo->addr = addr;
+                    memo->fmt = fmt;
+                    memo->siz = siz;
+                    memo->epoch = sTexImportEpoch;
+                }
                 rdp.textures_changed[i] = false;
             }
             bool linear_filter = configFiltering && ((rdp.other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT);
@@ -1208,131 +1265,129 @@ static void OPTIMIZE_O3 gfx_sp_tri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t 
         }
     }
 
-    bool z_is_from_0_to_1 = gfx_rapi->z_is_from_0_to_1();
+    // Per-triangle constants of the vertex attributes. The arithmetic is the same as when it
+    // was done per vertex: u8 / 255.0f comes from sU8ToF (those same quotients) and the
+    // power-of-two texture shifts are exact multiplies, so the output is bit-identical.
+    const bool tex_linear = (rdp.other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT;
+    float tex_w[2], tex_h[2], tex_uls8[2], tex_ult8[2], tex_smul[2], tex_tmul[2];
+    for (int32_t j = 0; j < 2; j++) {
+        if (!used_textures[j]) { continue; }
+        const struct TextureTile *tt = &rdp.texture_tile[j];
+        tex_w[j] = (uint32_t)((tt->lrs - tt->uls + 4) / 4);
+        tex_h[j] = (uint32_t)((tt->lrt - tt->ult + 4) / 4);
+        tex_uls8[j] = tt->uls * 8;
+        tex_ult8[j] = tt->ult * 8;
+        tex_smul[j] = tt->shifts == 0 ? 1.0f : (tt->shifts <= 10 ? 1.0f / (1 << tt->shifts) : (float)(1 << (16 - tt->shifts)));
+        tex_tmul[j] = tt->shiftt == 0 ? 1.0f : (tt->shiftt <= 10 ? 1.0f / (1 << tt->shiftt) : (float)(1 << (16 - tt->shiftt)));
+    }
+
+    float fog_rgb[3] = { 0 };
+    if (cm->use_fog) {
+        fog_rgb[0] = sU8ToF[rdp.fog_color.r] * sU8ToF[gFogColor[0]];
+        fog_rgb[1] = sU8ToF[rdp.fog_color.g] * sU8ToF[gFogColor[1]];
+        fog_rgb[2] = sU8ToF[rdp.fog_color.b] * sU8ToF[gFogColor[2]];
+    }
+
+    // combiner inputs: a constant color, or the vertex color / alpha
+    enum { IN_CONST, IN_SHADE, IN_SHADEA };
+    uint8_t in_kind[8];
+    float in_rgba[8][4];
+    const bool use_alpha = cm->use_alpha;
+    const bool alpha_one = cm->use_fog && cm->light_map; // shade alpha is 100% for fog
+    if (num_inputs > 8) { num_inputs = 8; }
+    for (int j = 0; j < num_inputs; j++) {
+        const struct RGBA *c = NULL;
+        uint8_t all = 0;
+        in_kind[j] = IN_CONST;
+        switch (comb->shader_input_mapping[j]) {
+            case CC_PRIM:   c = &rdp.prim_color; break;
+            case CC_ENV:    c = &rdp.env_color; break;
+            case CC_SHADE:  in_kind[j] = IN_SHADE; break;
+            case CC_SHADEA: in_kind[j] = IN_SHADEA; break;
+            case CC_PRIMA:  all = rdp.prim_color.a; break;
+            case CC_ENVA:   all = rdp.env_color.a; break;
+            case CC_LOD: {
+                float distance_frac = (v1->w - 3000.0f) / 3000.0f;
+                if (distance_frac < 0.0f) distance_frac = 0.0f;
+                if (distance_frac > 1.0f) distance_frac = 1.0f;
+                all = distance_frac * 255.0f;
+                break;
+            }
+            default: break;
+        }
+        if (in_kind[j] == IN_CONST) {
+            in_rgba[j][0] = sU8ToF[c ? c->r : all];
+            in_rgba[j][1] = sU8ToF[c ? c->g : all];
+            in_rgba[j][2] = sU8ToF[c ? c->b : all];
+            in_rgba[j][3] = alpha_one ? 1.0f : sU8ToF[c ? c->a : all];
+        }
+    }
 
     for (int32_t i = 0; i < 3; i++) {
-        float z = v_arr[i]->z, w = v_arr[i]->w;
-        if (z_is_from_0_to_1) {
+        const struct GfxVertex *vtx = v_arr[i];
+        float z = vtx->z, w = vtx->w;
+        if (sZIsFrom0To1) {
             z = (z + w) / 2.0f;
         }
-        buf_vbo[buf_vbo_len++] = v_arr[i]->x;
-        buf_vbo[buf_vbo_len++] = v_arr[i]->y;
-        buf_vbo[buf_vbo_len++] = z;
-        buf_vbo[buf_vbo_len++] = w;
+        float *out = &buf_vbo[buf_vbo_len];
+        *out++ = vtx->x;
+        *out++ = vtx->y;
+        *out++ = z;
+        *out++ = w;
         for (int32_t j = 0; j < 2; j++) {
             if (used_textures[j]) {
-                uint32_t tex_width = (rdp.texture_tile[j].lrs - rdp.texture_tile[j].uls + 4) / 4;
-                uint32_t tex_height = (rdp.texture_tile[j].lrt - rdp.texture_tile[j].ult + 4) / 4;
-                float u = (v_arr[i]->u - rdp.texture_tile[j].uls * 8) / 32.0f;
-                float v = (v_arr[i]->v - rdp.texture_tile[j].ult * 8) / 32.0f;
-
-                int shifts = rdp.texture_tile[j].shifts;
-                int shiftt = rdp.texture_tile[j].shiftt;
-                UNUSED int masks = rdp.texture_tile[j].masks;
-                UNUSED int maskt = rdp.texture_tile[j].maskt;
-                if (shifts != 0) {
-                    if (shifts <= 10) {
-                        u /= 1 << shifts;
-                    } else {
-                        u *= 1 << (16 - shifts);
-                    }
-                }
-                if (shiftt != 0) {
-                    if (shiftt <= 10) {
-                        v /= 1 << shiftt;
-                    } else {
-                        v *= 1 << (16 - shiftt);
-                    }
-                }
-
-                if ((rdp.other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT) {
+                float u = (vtx->u - tex_uls8[j]) / 32.0f;
+                float v = (vtx->v - tex_ult8[j]) / 32.0f;
+                u *= tex_smul[j];
+                v *= tex_tmul[j];
+                if (tex_linear) {
                     // Linear filter adds 0.5f to the coordinates (why?)
                     u += 0.5f;
                     v += 0.5f;
                 }
-
-                buf_vbo[buf_vbo_len++] = u / tex_width;
-                buf_vbo[buf_vbo_len++] = v / tex_height;
+                *out++ = u / tex_w[j];
+                *out++ = v / tex_h[j];
             }
         }
 
         if (cm->use_fog) {
-            f32 r = gFogColor[0] / 255.0f;
-            f32 g = gFogColor[1] / 255.0f;
-            f32 b = gFogColor[2] / 255.0f;
-            buf_vbo[buf_vbo_len++] = (rdp.fog_color.r / 255.0f) * r;
-            buf_vbo[buf_vbo_len++] = (rdp.fog_color.g / 255.0f) * g;
-            buf_vbo[buf_vbo_len++] = (rdp.fog_color.b / 255.0f) * b;
-            buf_vbo[buf_vbo_len++] = v_arr[i]->fog_z / 255.0f; // fog factor (not alpha)
+            *out++ = fog_rgb[0];
+            *out++ = fog_rgb[1];
+            *out++ = fog_rgb[2];
+            *out++ = sU8ToF[vtx->fog_z]; // fog factor (not alpha)
         }
 
         if (cm->light_map) {
-            struct RGBA* col = &v_arr[i]->color;
-            buf_vbo[buf_vbo_len++] = ( (((uint16_t)col->g) << 8) | ((uint16_t)col->r) ) / 65535.0f;
-            buf_vbo[buf_vbo_len++] = 1.0f - (( (((uint16_t)col->a) << 8) | ((uint16_t)col->b) ) / 65535.0f);
+            const struct RGBA* col = &vtx->color;
+            *out++ = ( (((uint16_t)col->g) << 8) | ((uint16_t)col->r) ) / 65535.0f;
+            *out++ = 1.0f - (( (((uint16_t)col->a) << 8) | ((uint16_t)col->b) ) / 65535.0f);
         }
 
         for (int j = 0; j < num_inputs; j++) {
-            struct RGBA *color = NULL;
-            struct RGBA tmp = { 0 };
-            for (int a = 0; a < (cm->use_alpha ? 2 : 1 ); a++) {
-                u8 mapping = comb->shader_input_mapping[j];
-
-                switch (mapping) {
-                    case CC_PRIM:
-                        color = &rdp.prim_color;
-                        break;
-                    case CC_SHADE:
-                        color = &v_arr[i]->color;
-                        break;
-                    case CC_ENV:
-                        color = &rdp.env_color;
-                        break;
-                    case CC_PRIMA:
-                        memset(&tmp, rdp.prim_color.a, sizeof(tmp));
-                        color = &tmp;
-                        break;
-                    case CC_SHADEA:
-                        memset(&tmp, v_arr[i]->color.a, sizeof(tmp));
-                        color = &tmp;
-                        break;
-                    case CC_ENVA:
-                        memset(&tmp, rdp.env_color.a, sizeof(tmp));
-                        color = &tmp;
-                        break;
-                    case CC_LOD:
-                    {
-                        float distance_frac = (v1->w - 3000.0f) / 3000.0f;
-                        if (distance_frac < 0.0f) distance_frac = 0.0f;
-                        if (distance_frac > 1.0f) distance_frac = 1.0f;
-                        tmp.r = tmp.g = tmp.b = tmp.a = distance_frac * 255.0f;
-                        color = &tmp;
-                        break;
-                    }
-                    default:
-                        memset(&tmp, 0, sizeof(tmp));
-                        color = &tmp;
-                        break;
-                }
-                if (a == 0) {
-                    buf_vbo[buf_vbo_len++] = color->r / 255.0f;
-                    buf_vbo[buf_vbo_len++] = color->g / 255.0f;
-                    buf_vbo[buf_vbo_len++] = color->b / 255.0f;
-                } else {
-                    if (cm->use_fog && (color == &v_arr[i]->color || cm->light_map)) {
-                        // Shade alpha is 100% for fog
-                        buf_vbo[buf_vbo_len++] = 1.0f;
-                    } else {
-                        buf_vbo[buf_vbo_len++] = color->a / 255.0f;
-                    }
+            switch (in_kind[j]) {
+                case IN_CONST:
+                    *out++ = in_rgba[j][0];
+                    *out++ = in_rgba[j][1];
+                    *out++ = in_rgba[j][2];
+                    if (use_alpha) { *out++ = in_rgba[j][3]; }
+                    break;
+                case IN_SHADE:
+                    *out++ = sU8ToF[vtx->color.r];
+                    *out++ = sU8ToF[vtx->color.g];
+                    *out++ = sU8ToF[vtx->color.b];
+                    if (use_alpha) { *out++ = cm->use_fog ? 1.0f : sU8ToF[vtx->color.a]; }
+                    break;
+                default: { // IN_SHADEA
+                    float a = sU8ToF[vtx->color.a];
+                    *out++ = a;
+                    *out++ = a;
+                    *out++ = a;
+                    if (use_alpha) { *out++ = alpha_one ? 1.0f : a; }
+                    break;
                 }
             }
         }
-        /*struct RGBA *color = &v_arr[i]->color;
-        buf_vbo[buf_vbo_len++] = color->r / 255.0f;
-        buf_vbo[buf_vbo_len++] = color->g / 255.0f;
-        buf_vbo[buf_vbo_len++] = color->b / 255.0f;
-        buf_vbo[buf_vbo_len++] = color->a / 255.0f;*/
+        buf_vbo_len = out - buf_vbo;
     }
     if (++buf_vbo_num_tris == MAX_BUFFERED) {
         gfx_flush();
@@ -2068,6 +2123,8 @@ void gfx_init(struct GfxWindowManagerAPI *wapi, struct GfxRenderingAPI *rapi, co
     gfx_rapi = rapi;
     gfx_wapi->init(window_title);
     gfx_rapi->init();
+    sZIsFrom0To1 = gfx_rapi->z_is_from_0_to_1();
+    for (int i = 0; i < 256; i++) { sU8ToF[i] = i / 255.0f; }
 
     gfx_cc_precomp();
 
@@ -2104,6 +2161,13 @@ void gfx_run(Gfx *commands) {
 
     sHasInverseCameraMatrix = false;
 
+    // DynOS / Lua texture overrides and re-uploads only change between frames
+    sTexImportEpoch++;
+
+    // so do the shader flags (Lua)
+    sShaderFlagsActive = false;
+    for (int i = 0; i < SHADER_FLAG_MAX; i++) { sShaderFlagsActive |= gShaderFlags[i] != 0; }
+
     //puts("New frame");
 
     if (!gfx_wapi->start_frame()) {
@@ -2120,6 +2184,37 @@ void gfx_run(Gfx *commands) {
 void gfx_end_frame_render(void) {
     gfx_flush();
     gfx_rapi->end_frame();
+}
+
+// Test (SM64_AB=1): render this frame's display list with the old and the new code paths
+// and compare the pictures. Both must match exactly; prints a line per tested frame.
+void gfx_ab_test_frame(Gfx *commands) {
+    extern bool gfx_opengl_read_pixels(uint8_t *buf, uint32_t w, uint32_t h);
+    uint32_t w = gfx_current_dimensions.width + 2 * gfx_current_dimensions.x_adjust_4by3;
+    uint32_t h = gfx_current_dimensions.height;
+    uint8_t *a = malloc((size_t)w * h * 4);
+    uint8_t *b = malloc((size_t)w * h * 4);
+    bool legacy = gGfxLegacy;
+    if (a && b) {
+        gGfxLegacy = true;
+        gfx_run(commands);
+        gfx_end_frame_render();
+        bool okA = gfx_opengl_read_pixels(a, w, h);
+        gGfxLegacy = false;
+        gfx_run(commands);
+        gfx_end_frame_render();
+        bool okB = gfx_opengl_read_pixels(b, w, h);
+        uint32_t diff = 0, maxd = 0;
+        for (size_t i = 0; okA && okB && i < (size_t)w * h * 4; i++) {
+            uint32_t d = a[i] > b[i] ? a[i] - b[i] : b[i] - a[i];
+            if (d) { diff++; if (d > maxd) { maxd = d; } }
+        }
+        printf("abtest %ux%u: %u of %u channels differ, max %u%s\n", w, h, diff, w * h * 4, maxd, (okA && okB) ? "" : " (read failed)");
+        fflush(stdout);
+    }
+    gGfxLegacy = legacy;
+    free(a);
+    free(b);
 }
 
 void gfx_display_frame(void) {
@@ -2451,6 +2546,8 @@ void gfx_pc_precomp_shader(uint32_t rgb1, uint32_t alpha1, uint32_t rgb2, uint32
 
     struct CombineMode* cm = &rdp.combine_mode;
     cm->flags = flags;
+    cm->spec = 1; // what gfx_sp_tri1 asks for (bilinear-filtered textures)
+    cm->three_point = configFiltering == 2;
 
     gfx_lookup_or_create_color_combiner(cm);
 }

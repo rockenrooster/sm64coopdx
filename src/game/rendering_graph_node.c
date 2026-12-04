@@ -240,7 +240,17 @@ struct MtxInterp {
     void *displayList;
     Mtx interp;
     u8 usingCamSpace;
+    // Computed by the first frame of the tick, reused by the others (they only differ in delta):
+    u8 prepared;
+    u8 accurate;
+    u8 same;     // a and b match: nothing to interpolate
+    Mtx a, b;    // the prev / current matrices the frames interpolate between
+    f32 prep[26];// their decompositions (accurate interpolation)
 };
+
+extern void delta_interpolate_mtx_prepare(f32 prep[26], Mtx* a, Mtx* b);
+extern void delta_interpolate_mtx_prepared(Mtx* out, const f32 prep[26], f32 delta);
+extern bool delta_interpolate_mtx_is_accurate(void);
 
 static struct GrowingArray* sMtxTbl = NULL;
 
@@ -303,7 +313,41 @@ void patch_mtx_before(void) {
     }
 }
 
+// Interpolating between two matching matrices returns (within rounding) the same matrix:
+// static scenery and idle objects. 1e-5 relative is far below a visible difference.
+static bool mtx_nearly_equal(const Mtx *a, const Mtx *b) {
+    const f32 *x = &a->m[0][0], *y = &b->m[0][0];
+    for (s32 i = 0; i < 16; i++) {
+        if (fabsf(x[i] - y[i]) > 1e-5f * (1.0f + fabsf(y[i]))) { return false; }
+    }
+    return true;
+}
+
+// Test (SM64_INTERP_CHECK=1, PC): compare every interpolated matrix with the uncached path.
+static s8 sInterpCheck = -1;
+static f32 sInterpCheckMax = 0;
+static u32 sInterpCheckSame = 0, sInterpCheckCount = 0, sInterpCheckFrames = 0;
+static void interp_check(struct MtxInterp *interp, f32 delta) {
+    Mtx ref;
+    delta_interpolate_mtx(&ref, &interp->a, &interp->b, delta);
+    const f32 *x = &ref.m[0][0], *y = &interp->interp.m[0][0];
+    for (s32 i = 0; i < 16; i++) {
+        f32 d = fabsf(x[i] - y[i]) / (1.0f + fabsf(x[i]));
+        if (d > sInterpCheckMax) { sInterpCheckMax = d; }
+    }
+    sInterpCheckSame += interp->same;
+    sInterpCheckCount++;
+}
+
 void patch_mtx_interpolated(f32 delta) {
+    if (sInterpCheck < 0) { sInterpCheck = getenv("SM64_INTERP_CHECK") != NULL; }
+    if (sInterpCheck && ++sInterpCheckFrames % 300 == 0) {
+        printf("interpcheck: %u matrices, %u static, max rel diff %g\n", sInterpCheckCount, sInterpCheckSame, sInterpCheckMax);
+        fflush(stdout);
+        sInterpCheckMax = 0;
+        sInterpCheckSame = sInterpCheckCount = 0;
+    }
+
     if (sPerspectiveNode != NULL) {
         if (gCamSkipInterp) {
             sPerspectiveNode->prevFov = sPerspectiveNode->fov;
@@ -389,20 +433,32 @@ void patch_mtx_interpolated(f32 delta) {
     for (u32 i = 0; i < sMtxTbl->count; i++) {
         struct MtxInterp *interp = sMtxTbl->buffer[i];
         Gfx *pos = interp->pos;
-        Mtx *srcMtx = interp->mtx;
-        Mtx *srcMtxPrev = interp->mtxPrev;
 
-        if (interp->usingCamSpace && translateCamSpace) {
-            // transform out of camera space so the matrix can interp in world space
-            Mtx bufMtx, bufMtxPrev;
-            mtxf_copy(bufMtx.m, srcMtx->m);
-            mtxf_copy(bufMtxPrev.m, srcMtxPrev->m);
-            mtxf_mul(bufMtx.m, bufMtx.m, camTranfInv.m);
-            mtxf_mul(bufMtxPrev.m, bufMtxPrev.m, prevCamTranfInv.m);
-            srcMtx = &bufMtx;
-            srcMtxPrev = &bufMtxPrev;
+        if (!interp->prepared) {
+            // per tick: the source matrices (out of camera space so they interp in world space)
+            if (interp->usingCamSpace && translateCamSpace) {
+                mtxf_mul(interp->b.m, interp->mtx->m, camTranfInv.m);
+                mtxf_mul(interp->a.m, interp->mtxPrev->m, prevCamTranfInv.m);
+            } else {
+                mtxf_copy(interp->b.m, interp->mtx->m);
+                mtxf_copy(interp->a.m, interp->mtxPrev->m);
+            }
+            interp->same = mtx_nearly_equal(&interp->a, &interp->b);
+            interp->accurate = delta_interpolate_mtx_is_accurate();
+            if (interp->accurate && !interp->same) {
+                delta_interpolate_mtx_prepare(interp->prep, &interp->a, &interp->b);
+            }
+            interp->prepared = TRUE;
         }
-        delta_interpolate_mtx(&interp->interp, srcMtxPrev, srcMtx, delta);
+
+        if (interp->same) {
+            interp->interp = interp->b;
+        } else if (interp->accurate) {
+            delta_interpolate_mtx_prepared(&interp->interp, interp->prep, delta);
+        } else {
+            delta_interpolate_mtx(&interp->interp, &interp->a, &interp->b, delta);
+        }
+        if (sInterpCheck) { interp_check(interp, delta); }
         if (interp->usingCamSpace) {
             // transform back to camera space, respecting camera interpolation
             mtxf_mul(interp->interp.m, interp->interp.m, camInterp.m);
@@ -543,6 +599,7 @@ static void geo_process_master_list_sub(struct GraphNodeMasterList *node) {
                 interp->mtxPrev = currList->transformPrev;
                 interp->displayList = currList->displayList;
                 interp->usingCamSpace = currList->usingCamSpace;
+                interp->prepared = FALSE;
 
                 gSPMatrix(gDisplayListHead++, VIRTUAL_TO_PHYSICAL(currList->transformPrev),
                           G_MTX_MODELVIEW | G_MTX_LOAD | G_MTX_NOPUSH);

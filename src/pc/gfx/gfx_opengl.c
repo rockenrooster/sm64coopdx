@@ -32,6 +32,9 @@
 #include "gfx_cc.h"
 #include "gfx_rendering_api.h"
 #include "gfx_pc.h"
+#include "pc/utils/misc.h"
+
+void gfx_get_dimensions(uint32_t *width, uint32_t *height);
 
 #define TEX_CACHE_STEP 512
 
@@ -48,6 +51,17 @@ struct ShaderProgram {
     bool used_noise;
     bool used_lightmap;
     bool world_geometry;
+    GLuint vao; // attribute layout over opengl_vbo, offset 0 (GLES 3 / GL 3+)
+    // last uniform values sent to this program (uniforms are per program state)
+    struct {
+        GLfloat tex_size[2][2];
+        GLint tex_filter[2];
+        GLint filter;
+        GLfloat frame_count;
+        GLfloat lightmap[3];
+        int flags[SHADER_FLAG_MAX];
+        f32 flag_values[SHADER_FLAG_MAX];
+    } u;
 };
 
 struct GLTexture {
@@ -57,8 +71,8 @@ struct GLTexture {
 };
 
 static struct ShaderProgram shader_program_pool[CC_MAX_SHADERS];
-static uint8_t shader_program_pool_size = 0;
-static uint8_t shader_program_pool_index = 0;
+static uint16_t shader_program_pool_size = 0;
+static uint16_t shader_program_pool_index = 0;
 static GLuint opengl_vbo;
 static GLuint opengl_vao;
 
@@ -72,6 +86,61 @@ static int opengl_curtex = 0;
 
 static uint32_t frame_count;
 
+extern bool gGfxLegacy; // gfx_pc.c: old code paths (A/B test)
+
+// Vertex streaming. With GL_EXT/ARB_buffer_storage the vertex buffer is one persistent,
+// coherent mapping split in segments, one per frame, each guarded by a fence; every batch
+// is copied to the next free spot and drawn with glDrawArrays(first), so the per-program
+// attribute layout (VAO, offset 0) never changes. Without it: glBufferData per batch.
+#ifndef APIENTRY
+#define APIENTRY
+#endif
+#ifndef GL_MAP_PERSISTENT_BIT
+#define GL_MAP_PERSISTENT_BIT 0x0040
+#endif
+#ifndef GL_MAP_COHERENT_BIT
+#define GL_MAP_COHERENT_BIT 0x0080
+#endif
+typedef void (APIENTRY *BufferStorageFn)(GLenum target, GLsizeiptr size, const void *data, GLbitfield flags);
+
+#define RING_SEGMENTS 4
+#define RING_SEGMENT_SIZE (2 * 1024 * 1024)
+static bool use_vaos;
+static uint8_t *ring_ptr;      // NULL: no persistent mapping
+static size_t ring_pos;        // absolute byte offset of the next write
+static int ring_seg;
+static GLsync ring_fence[RING_SEGMENTS];
+static GLuint bound_vao;
+static GLuint legacy_vbo, legacy_vao; // old upload path for the A/B test when the ring is in use
+static bool legacy_vbo_bound;
+
+static void ring_enter_segment(int seg) {
+    if (ring_fence[seg]) {
+        glClientWaitSync(ring_fence[seg], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+        glDeleteSync(ring_fence[seg]);
+        ring_fence[seg] = NULL;
+    }
+    ring_seg = seg;
+    ring_pos = (size_t)seg * RING_SEGMENT_SIZE;
+}
+
+static void ring_next_segment(void) {
+    if (ring_fence[ring_seg]) { glDeleteSync(ring_fence[ring_seg]); }
+    ring_fence[ring_seg] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    ring_enter_segment((ring_seg + 1) % RING_SEGMENTS);
+}
+
+// space for `bytes` of vertices of `stride` bytes each; returns the first vertex index
+static GLint ring_alloc(size_t bytes, size_t stride) {
+    size_t start = (ring_pos + stride - 1) / stride * stride;
+    if (start + bytes > (size_t)(ring_seg + 1) * RING_SEGMENT_SIZE) {
+        ring_next_segment();
+        start = (ring_pos + stride - 1) / stride * stride;
+    }
+    ring_pos = start + bytes;
+    return (GLint)(start / stride);
+}
+
 static bool gfx_opengl_z_is_from_0_to_1(void) {
     return false;
 }
@@ -81,34 +150,73 @@ static void gfx_opengl_vertex_array_set_attribs(struct ShaderProgram *prg) {
     size_t pos = 0;
 
     for (int i = 0; i < prg->num_attribs; i++) {
-        glEnableVertexAttribArray(prg->attrib_locations[i]);
-        glVertexAttribPointer(prg->attrib_locations[i], prg->attrib_sizes[i], GL_FLOAT, GL_FALSE, num_floats * sizeof(float), (void *) (pos * sizeof(float)));
+        if (prg->attrib_locations[i] >= 0) {
+            glEnableVertexAttribArray(prg->attrib_locations[i]);
+            glVertexAttribPointer(prg->attrib_locations[i], prg->attrib_sizes[i], GL_FLOAT, GL_FALSE, num_floats * sizeof(float), (void *) (pos * sizeof(float)));
+        }
         pos += prg->attrib_sizes[i];
     }
 }
 
+static void gfx_opengl_bind_vao(GLuint vao) {
+    if (vao != bound_vao) {
+        glBindVertexArray(vao);
+        bound_vao = vao;
+    }
+}
+
 static inline void gfx_opengl_set_shader_uniforms(struct ShaderProgram *prg) {
-    if (prg->used_noise) { glUniform1f(prg->uniform_locations[4], (float)frame_count); }
-    if (prg->used_lightmap) { glUniform3f(prg->uniform_locations[5], gVertexColor[0] / 255.0f, gVertexColor[1] / 255.0f, gVertexColor[2] / 255.0f); }
+    bool force = gGfxLegacy;
+    if (prg->used_noise && (force || prg->u.frame_count != (float)frame_count)) {
+        prg->u.frame_count = (float)frame_count;
+        glUniform1f(prg->uniform_locations[4], (float)frame_count);
+    }
+    if (prg->used_lightmap) {
+        GLfloat c[3] = { gVertexColor[0] / 255.0f, gVertexColor[1] / 255.0f, gVertexColor[2] / 255.0f };
+        if (force || memcmp(c, prg->u.lightmap, sizeof(c))) {
+            memcpy(prg->u.lightmap, c, sizeof(c));
+            glUniform3f(prg->uniform_locations[5], c[0], c[1], c[2]);
+        }
+    }
     if (prg->world_geometry) {
-        glUniform1iv(prg->uniform_locations[6], SHADER_FLAG_MAX, gShaderFlags);
-        glUniform1fv(prg->uniform_locations[7], SHADER_FLAG_MAX, gShaderFlagValues);
+        if (force || memcmp(prg->u.flags, gShaderFlags, sizeof(prg->u.flags))) {
+            memcpy(prg->u.flags, gShaderFlags, sizeof(prg->u.flags));
+            glUniform1iv(prg->uniform_locations[6], SHADER_FLAG_MAX, gShaderFlags);
+        }
+        if (force || memcmp(prg->u.flag_values, gShaderFlagValues, sizeof(prg->u.flag_values))) {
+            memcpy(prg->u.flag_values, gShaderFlagValues, sizeof(prg->u.flag_values));
+            glUniform1fv(prg->uniform_locations[7], SHADER_FLAG_MAX, gShaderFlagValues);
+        }
     }
 
-    glUniform1i(prg->uniform_locations[8], configFiltering);
+    if (prg->uniform_locations[8] >= 0 && (force || prg->u.filter != (GLint)configFiltering)) {
+        prg->u.filter = (GLint)configFiltering;
+        glUniform1i(prg->uniform_locations[8], configFiltering);
+    }
 }
 
 static inline void gfx_opengl_set_texture_uniforms(struct ShaderProgram *prg, const int tile) {
-    if (prg->used_textures[tile] && opengl_tex[tile]) {
-        glUniform2f(prg->uniform_locations[tile*2 + 0], opengl_tex[tile]->size[0], opengl_tex[tile]->size[1]);
-        glUniform1i(prg->uniform_locations[tile*2 + 1], opengl_tex[tile]->filter);
+    if (prg && prg->used_textures[tile] && opengl_tex[tile]) {
+        struct GLTexture *t = opengl_tex[tile];
+        bool force = gGfxLegacy;
+        if (prg->uniform_locations[tile*2 + 0] >= 0 && (force || prg->u.tex_size[tile][0] != t->size[0] || prg->u.tex_size[tile][1] != t->size[1])) {
+            prg->u.tex_size[tile][0] = t->size[0];
+            prg->u.tex_size[tile][1] = t->size[1];
+            glUniform2f(prg->uniform_locations[tile*2 + 0], t->size[0], t->size[1]);
+        }
+        if (prg->uniform_locations[tile*2 + 1] >= 0 && (force || prg->u.tex_filter[tile] != (GLint)t->filter)) {
+            prg->u.tex_filter[tile] = (GLint)t->filter;
+            glUniform1i(prg->uniform_locations[tile*2 + 1], t->filter);
+        }
     }
 }
 
 static void gfx_opengl_unload_shader(struct ShaderProgram *old_prg) {
     if (old_prg != NULL) {
-        for (int i = 0; i < old_prg->num_attribs; i++)
-            glDisableVertexAttribArray(old_prg->attrib_locations[i]);
+        if (!use_vaos) {
+            for (int i = 0; i < old_prg->num_attribs; i++)
+                if (old_prg->attrib_locations[i] >= 0) glDisableVertexAttribArray(old_prg->attrib_locations[i]);
+        }
         if (old_prg == opengl_prg)
             opengl_prg = NULL;
     } else {
@@ -119,7 +227,11 @@ static void gfx_opengl_unload_shader(struct ShaderProgram *old_prg) {
 static void gfx_opengl_load_shader(struct ShaderProgram *new_prg) {
     opengl_prg = new_prg;
     glUseProgram(new_prg->opengl_program_id);
-    gfx_opengl_vertex_array_set_attribs(new_prg);
+    if (use_vaos) {
+        gfx_opengl_bind_vao(new_prg->vao);
+    } else {
+        gfx_opengl_vertex_array_set_attribs(new_prg);
+    }
     gfx_opengl_set_shader_uniforms(new_prg);
     gfx_opengl_set_texture_uniforms(new_prg, 0);
     gfx_opengl_set_texture_uniforms(new_prg, 1);
@@ -263,6 +375,16 @@ static struct ShaderProgram *gfx_opengl_create_and_load_new_shader(struct ColorC
     bool opt_2cycle = cc->cm.use_2cycle;
     bool opt_light_map = cc->cm.light_map;
     bool world_geometry = cc->cm.world_geometry;
+    // spec programs: the filter is chosen here, not per pixel from uniforms (cm.three_point)
+    bool spec = cc->cm.spec;
+    bool three_point = cc->cm.three_point;
+#ifdef USE_GLES
+    const char *tex_fn = "texture";
+    bool size_uniform = !spec;      // GLSL ES 3.00 has textureSize()
+#else
+    const char *tex_fn = "texture2D";
+    bool size_uniform = !spec || three_point;
+#endif
 
 #ifdef USE_GLES
     bool opt_dither = false;
@@ -353,8 +475,8 @@ static struct ShaderProgram *gfx_opengl_create_and_load_new_shader(struct ColorC
     for (int t = 0; t < 2; t++) {
         if (ccf.used_textures[t]) {
             fs_len += sprintf(fs_buf + fs_len, "uniform sampler2D uTex%d;\n", t);
-            fs_len += sprintf(fs_buf + fs_len, "uniform vec2 uTex%dSize;\n", t);
-            fs_len += sprintf(fs_buf + fs_len, "uniform bool uTex%dFilter;\n", t);
+            if (size_uniform) { fs_len += sprintf(fs_buf + fs_len, "uniform vec2 uTex%dSize;\n", t); }
+            if (!spec) { fs_len += sprintf(fs_buf + fs_len, "uniform bool uTex%dFilter;\n", t); }
         }
     }
 
@@ -368,7 +490,7 @@ static struct ShaderProgram *gfx_opengl_create_and_load_new_shader(struct ColorC
         append_line(fs_buf, &fs_len, "#define TEX_OFFSET(off) texture2D(tex, texCoord - (off)/texSize)");
 #endif
 
-    if (ccf.used_textures[0] || ccf.used_textures[1]) {
+    if ((ccf.used_textures[0] || ccf.used_textures[1]) && (!spec || three_point)) {
         append_line(fs_buf, &fs_len, "vec4 filter3point(in sampler2D tex, in vec2 texCoord, in vec2 texSize) {");
         append_line(fs_buf, &fs_len, "    vec2 offset = fract(texCoord*texSize - vec2(0.5));");
         append_line(fs_buf, &fs_len, "    offset -= step(1.0, offset.x + offset.y);");
@@ -377,6 +499,8 @@ static struct ShaderProgram *gfx_opengl_create_and_load_new_shader(struct ColorC
         append_line(fs_buf, &fs_len, "    vec4 c2 = TEX_OFFSET(vec2(offset.x, offset.y - sign(offset.y)));");
         append_line(fs_buf, &fs_len, "    return c0 + abs(offset.x)*(c1-c0) + abs(offset.y)*(c2-c0);");
         append_line(fs_buf, &fs_len, "}");
+    }
+    if ((ccf.used_textures[0] || ccf.used_textures[1]) && !spec) {
         append_line(fs_buf, &fs_len, "vec4 sampleTex(in sampler2D tex, in vec2 uv, in vec2 texSize, in bool dofilter, in int filterMode) {");
         append_line(fs_buf, &fs_len, "    if (dofilter && filterMode == 2) {");
         append_line(fs_buf, &fs_len, "        return filter3point(tex, uv, texSize);");
@@ -459,7 +583,7 @@ static struct ShaderProgram *gfx_opengl_create_and_load_new_shader(struct ColorC
         fs_len += sprintf(fs_buf + fs_len, "uniform float uShaderFlagValues[%d];\n", SHADER_FLAG_MAX);
     }
 
-    append_line(fs_buf, &fs_len, "uniform int uFilter;");
+    if (!spec) { append_line(fs_buf, &fs_len, "uniform int uFilter;"); }
 
     append_line(fs_buf, &fs_len, "void main() {");
 
@@ -467,16 +591,22 @@ static struct ShaderProgram *gfx_opengl_create_and_load_new_shader(struct ColorC
         append_line(fs_buf, &fs_len, "float noise = floor(random(floor(vec3(gl_FragCoord.xy, uFrameCount))) + 0.5);");
     }
 
-    if (ccf.used_textures[0]) {
-        append_line(fs_buf, &fs_len, "vec4 texVal0 = sampleTex(uTex0, vTexCoord0, uTex0Size, uTex0Filter, uFilter);");
-    }
-    if (ccf.used_textures[1]) {
-        if (opt_light_map) {
-            append_line(fs_buf, &fs_len, "vec4 texVal1 = sampleTex(uTex1, vLightMap, uTex1Size, uTex1Filter, uFilter);");
+    for (int t = 0; t < 2; t++) {
+        if (!ccf.used_textures[t]) { continue; }
+        char uv[16];
+        sprintf(uv, (t == 1 && opt_light_map) ? "vLightMap" : "vTexCoord%d", t);
+        if (!spec) {
+            fs_len += sprintf(fs_buf + fs_len, "vec4 texVal%d = sampleTex(uTex%d, %s, uTex%dSize, uTex%dFilter, uFilter);\n", t, t, uv, t, t);
+        } else if (three_point && size_uniform) {
+            fs_len += sprintf(fs_buf + fs_len, "vec4 texVal%d = filter3point(uTex%d, %s, uTex%dSize);\n", t, t, uv, t);
+        } else if (three_point) {
+            fs_len += sprintf(fs_buf + fs_len, "vec4 texVal%d = filter3point(uTex%d, %s, vec2(textureSize(uTex%d, 0)));\n", t, t, uv, t);
+        } else {
+            fs_len += sprintf(fs_buf + fs_len, "vec4 texVal%d = %s(uTex%d, %s);\n", t, tex_fn, t, uv);
+        }
+        if (t == 1 && opt_light_map) {
             append_line(fs_buf, &fs_len, "texVal0.rgb *= uLightmapColor.rgb;");
             append_line(fs_buf, &fs_len, "texVal1.rgb = texVal1.rgb * texVal1.rgb + texVal1.rgb;");
-        } else {
-            append_line(fs_buf, &fs_len, "vec4 texVal1 = sampleTex(uTex1, vTexCoord1, uTex1Size, uTex1Filter, uFilter);");
         }
     }
 
@@ -643,12 +773,24 @@ static struct ShaderProgram *gfx_opengl_create_and_load_new_shader(struct ColorC
     glAttachShader(shader_program, vertex_shader);
     glAttachShader(shader_program, fragment_shader);
     glLinkProgram(shader_program);
+    glDeleteShader(vertex_shader);   // freed with the program
+    glDeleteShader(fragment_shader);
 
     size_t cnt = 0;
 
     struct ShaderProgram *prg = &shader_program_pool[shader_program_pool_index];
     shader_program_pool_index = (shader_program_pool_index + 1) % CC_MAX_SHADERS;
     if (shader_program_pool_size < CC_MAX_SHADERS) { shader_program_pool_size++; }
+    if (prg->opengl_program_id) { // slot reused: free the evicted program
+        if (prg == opengl_prg) { opengl_prg = NULL; }
+        glDeleteProgram(prg->opengl_program_id);
+        if (prg->vao) {
+            if (prg->vao == bound_vao) { glBindVertexArray(0); bound_vao = 0; }
+            glDeleteVertexArrays(1, &prg->vao);
+            prg->vao = 0;
+        }
+    }
+    memset(&prg->u, 0xff, sizeof(prg->u)); // nothing sent yet
 
     prg->attrib_locations[cnt] = glGetAttribLocation(shader_program, "aVtxPos");
     prg->attrib_sizes[cnt] = 4;
@@ -691,6 +833,14 @@ static struct ShaderProgram *gfx_opengl_create_and_load_new_shader(struct ColorC
     prg->used_textures[1] = ccf.used_textures[1];
     prg->num_floats = num_floats;
     prg->num_attribs = cnt;
+
+    if (use_vaos) {
+        glGenVertexArrays(1, &prg->vao);
+        gfx_opengl_bind_vao(prg->vao);
+        glBindBuffer(GL_ARRAY_BUFFER, opengl_vbo);
+        legacy_vbo_bound = false;
+        gfx_opengl_vertex_array_set_attribs(prg);
+    }
 
     glUseProgram(shader_program);
     for (int t = 0; t < 2; t++) {
@@ -752,12 +902,13 @@ static void gfx_opengl_shader_get_info(struct ShaderProgram *prg, uint8_t *num_i
 
 static GLuint gfx_opengl_new_texture(void) {
     if (num_textures >= tex_cache_size) {
+        // keep the bound textures' records: gfx_pc skips re-selecting unchanged textures
+        ptrdiff_t bound[2] = { opengl_tex[0] ? opengl_tex[0] - tex_cache : -1, opengl_tex[1] ? opengl_tex[1] - tex_cache : -1 };
         tex_cache_size += TEX_CACHE_STEP;
         tex_cache = realloc(tex_cache, sizeof(struct GLTexture) * tex_cache_size);
         if (!tex_cache) sys_fatal("out of memory allocating texture cache");
-        // invalidate these because they might be pointing to garbage now
-        opengl_tex[0] = NULL;
-        opengl_tex[1] = NULL;
+        opengl_tex[0] = bound[0] >= 0 ? tex_cache + bound[0] : NULL;
+        opengl_tex[1] = bound[1] >= 0 ? tex_cache + bound[1] : NULL;
     }
     glGenTextures(1, &tex_cache[num_textures].gltex);
     return num_textures++;
@@ -838,7 +989,28 @@ static void gfx_opengl_set_use_alpha(bool use_alpha) {
 
 static void gfx_opengl_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
     //printf("flushing %d tris\n", buf_vbo_num_tris);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(float) * buf_vbo_len, buf_vbo, GL_STREAM_DRAW);
+    size_t bytes = sizeof(float) * buf_vbo_len;
+    if (ring_ptr && !gGfxLegacy && opengl_prg) {
+        gfx_opengl_bind_vao(opengl_prg->vao);
+        GLint first = ring_alloc(bytes, opengl_prg->num_floats * sizeof(float));
+        memcpy(ring_ptr + (size_t)first * opengl_prg->num_floats * sizeof(float), buf_vbo, bytes);
+        glDrawArrays(GL_TRIANGLES, first, 3 * buf_vbo_num_tris);
+        return;
+    }
+    if (ring_ptr && opengl_prg) {
+        // A/B test with the ring in use: the old path (one buffer, attributes set per program)
+        static struct ShaderProgram *legacy_layout;
+        gfx_opengl_bind_vao(legacy_vao);
+        if (!legacy_vbo_bound) { glBindBuffer(GL_ARRAY_BUFFER, legacy_vbo); legacy_vbo_bound = true; }
+        if (legacy_layout != opengl_prg) {
+            for (GLuint i = 0; i < 8; i++) { glDisableVertexAttribArray(i); }
+            gfx_opengl_vertex_array_set_attribs(opengl_prg);
+            legacy_layout = opengl_prg;
+        }
+    } else if (use_vaos && opengl_prg) {
+        gfx_opengl_bind_vao(opengl_prg->vao);
+    }
+    glBufferData(GL_ARRAY_BUFFER, bytes, buf_vbo, GL_STREAM_DRAW);
     glDrawArrays(GL_TRIANGLES, 0, 3 * buf_vbo_num_tris);
 }
 
@@ -890,7 +1062,35 @@ static void gfx_opengl_init(void) {
     if (vmajor >= 3 && !is_es) {
         glGenVertexArrays(1, &opengl_vao);
         glBindVertexArray(opengl_vao);
+        bound_vao = opengl_vao;
     }
+
+    // GLES 3 and GL 3+: one VAO per program; with buffer storage, a persistent vertex ring
+    use_vaos = vmajor >= 3;
+    BufferStorageFn buffer_storage = NULL;
+    if (SDL_GL_ExtensionSupported("GL_EXT_buffer_storage")) {
+        buffer_storage = (BufferStorageFn)SDL_GL_GetProcAddress("glBufferStorageEXT");
+    } else if (SDL_GL_ExtensionSupported("GL_ARB_buffer_storage")) {
+        buffer_storage = (BufferStorageFn)SDL_GL_GetProcAddress("glBufferStorage");
+    }
+    const char *no_ring = getenv("SM64_NO_PERSISTENT");
+    if (use_vaos && buffer_storage && !(no_ring && no_ring[0] == '1')) {
+        const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+        const GLsizeiptr size = (GLsizeiptr)RING_SEGMENTS * RING_SEGMENT_SIZE;
+        while (glGetError() != GL_NO_ERROR) {}
+        buffer_storage(GL_ARRAY_BUFFER, size, NULL, flags);
+        ring_ptr = glGetError() == GL_NO_ERROR ? glMapBufferRange(GL_ARRAY_BUFFER, 0, size, flags) : NULL;
+        if (ring_ptr) {
+            glGenBuffers(1, &legacy_vbo);
+            glGenVertexArrays(1, &legacy_vao);
+        } else { // immutable storage is unusable for glBufferData: start over with a plain buffer
+            glDeleteBuffers(1, &opengl_vbo);
+            glGenBuffers(1, &opengl_vbo);
+            glBindBuffer(GL_ARRAY_BUFFER, opengl_vbo);
+        }
+    }
+    SDL_Log("gfx_opengl: GL%s %d.%d, %s, vertex %s", is_es ? " ES" : "", vmajor, vminor,
+           use_vaos ? "VAO per program" : "attributes per program", ring_ptr ? "ring (persistent mapping)" : "glBufferData per batch");
 
     glDepthFunc(GL_LEQUAL);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -912,6 +1112,7 @@ static void gfx_opengl_on_resize(void) {
 
 static void gfx_opengl_start_frame(void) {
     frame_count++;
+    if (ring_ptr) { ring_next_segment(); }
 
     glDisable(GL_SCISSOR_TEST);
     glDepthMask(GL_TRUE); // Must be set to clear Z-buffer
@@ -920,7 +1121,51 @@ static void gfx_opengl_start_frame(void) {
     glEnable(GL_SCISSOR_TEST);
 }
 
+#ifndef __ANDROID__
+#include <stb/stb_image_write.h> // implementation lives in data/dynos_bin_tex.cpp
+
+// Test hook: SM64_SHOT_AT="20,40" SM64_SHOT_DIR="out" writes out/shot_<secs>.png
+// from the back buffer at those run times (seconds since the first frame).
+static void gfx_opengl_maybe_capture(void) {
+    static const char *at = NULL;
+    static double start = -1;
+    if (start < 0) {
+        at = getenv("SM64_SHOT_AT");
+        start = clock_elapsed_f64();
+    }
+    if (!at || !*at) { return; }
+    int secs = atoi(at);
+    if (clock_elapsed_f64() - start < secs) { return; }
+    const char *comma = strchr(at, ',');
+    at = comma ? comma + 1 : NULL;
+
+    GLint vp[4];
+    glGetIntegerv(GL_VIEWPORT, vp);
+    uint32_t w = 0, h = 0;
+    gfx_get_dimensions(&w, &h);
+    uint8_t *px = malloc((size_t)w * h * 4);
+    if (!px) { return; }
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    const char *dir = getenv("SM64_SHOT_DIR");
+    char path[512];
+    snprintf(path, sizeof(path), "%s/shot_%d.png", dir ? dir : ".", secs);
+    stbi_flip_vertically_on_write(1);
+    stbi_write_png(path, w, h, 4, px, w * 4);
+    free(px);
+}
+#endif
+
+bool gfx_opengl_read_pixels(uint8_t *buf, uint32_t w, uint32_t h) {
+    while (glGetError() != GL_NO_ERROR) {}
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+    return glGetError() == GL_NO_ERROR;
+}
+
 static void gfx_opengl_end_frame(void) {
+#ifndef __ANDROID__
+    gfx_opengl_maybe_capture();
+#endif
 }
 
 static void gfx_opengl_finish_render(void) {

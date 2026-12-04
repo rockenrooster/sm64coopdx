@@ -502,15 +502,23 @@ static void rematrix(Mtx * mat, f32 tranfs[13]) {
     }
 }
 
-inline static void delta_interpolate_mtx_accurate(Mtx* out, Mtx* a, Mtx* b, f32 delta) {
+// Accurate interpolation in two steps: decomposing the two matrices only depends on the
+// matrices, so a caller interpolating the same pair for several frames (every rendered
+// frame of one game tick) can do it once (prep holds both decompositions).
+void delta_interpolate_mtx_prepare(f32 prep[26], Mtx* a, Mtx* b) {
+    memset(prep, 0, sizeof(f32) * 26);
+    unmatrix(a, prep);
+    unmatrix(b, prep + 13);
+}
+
+void delta_interpolate_mtx_prepared(Mtx* out, const f32 prep[26], f32 delta) {
     int i = 0;
-    f32 matTranfsA[13] = { 0 };
-    f32 matTranfsB[13] = { 0 };
+    f32 matTranfsA[13];
+    f32 matTranfsB[13];
+    memcpy(matTranfsA, prep, sizeof(matTranfsA));
+    memcpy(matTranfsB, prep + 13, sizeof(matTranfsB));
 
     f32 antiDelta = 1.0f - delta;
-
-    unmatrix(a, matTranfsA);
-    unmatrix(b, matTranfsB);
 
     // skip rot quat
     for (i = 0; i < 6; ++i) {
@@ -523,6 +531,17 @@ inline static void delta_interpolate_mtx_accurate(Mtx* out, Mtx* a, Mtx* b, f32 
     rot_quat_slerp(matTranfsB + 6, matTranfsA + 6, matTranfsB + 6, delta);
 
     rematrix(out, matTranfsB);
+}
+
+bool delta_interpolate_mtx_is_accurate(void) {
+    // HACK: Limit accurate interpolation to 64-bit builds
+    return sizeof(void*) > 4 && configInterpolationMode;
+}
+
+inline static void delta_interpolate_mtx_accurate(Mtx* out, Mtx* a, Mtx* b, f32 delta) {
+    f32 prep[26];
+    delta_interpolate_mtx_prepare(prep, a, b);
+    delta_interpolate_mtx_prepared(out, prep, delta);
 }
 
 void delta_interpolate_mtx(Mtx* out, Mtx* a, Mtx* b, f32 delta) {
@@ -544,22 +563,19 @@ void delta_interpolate_mtx(Mtx* out, Mtx* a, Mtx* b, f32 delta) {
 }
 
 void detect_and_skip_mtx_interpolation(Mtx** mtxPrev, Mtx** mtx) {
-    // if the matrix has changed "too much", then skip interpolation
-    const f32 minDot = sqrt(2.0f) / -3.0f;
-    Vec3f prevX; vec3f_copy(prevX, (f32*)(*mtxPrev)->m[0]); vec3f_normalize(prevX);
-    Vec3f prevY; vec3f_copy(prevY, (f32*)(*mtxPrev)->m[1]); vec3f_normalize(prevY);
-    Vec3f prevZ; vec3f_copy(prevZ, (f32*)(*mtxPrev)->m[2]); vec3f_normalize(prevZ);
-
-    Vec3f nextX; vec3f_copy(nextX, (f32*)(*mtx)->m[0]); vec3f_normalize(nextX);
-    Vec3f nextY; vec3f_copy(nextY, (f32*)(*mtx)->m[1]); vec3f_normalize(nextY);
-    Vec3f nextZ; vec3f_copy(nextZ, (f32*)(*mtx)->m[2]); vec3f_normalize(nextZ);
-
-    f32 dotX = vec3f_dot(prevX, nextX);
-    f32 dotY = vec3f_dot(prevY, nextY);
-    f32 dotZ = vec3f_dot(prevZ, nextZ);
-
-    if ((dotX < minDot) || (dotY < minDot) || (dotZ < minDot)) {
-        *mtx = *mtxPrev;
+    // if the matrix has changed "too much", then skip interpolation:
+    // an axis whose cosine to its previous direction is below -sqrt(2)/3. Runs for every
+    // display list of every tick, so compare without normalizing (no sqrt / divide):
+    // dot / (|p| |n|) < -sqrt(2)/3  <=>  dot < 0 && dot^2 > (2/9) |p|^2 |n|^2
+    const f32 minDotSq = 2.0f / 9.0f;
+    for (s32 i = 0; i < 3; i++) {
+        const f32 *p = (*mtxPrev)->m[i];
+        const f32 *n = (*mtx)->m[i];
+        f32 dot = p[0] * n[0] + p[1] * n[1] + p[2] * n[2];
+        if (dot < 0.0f && dot * dot > minDotSq * (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2])) {
+            *mtx = *mtxPrev;
+            return;
+        }
     }
 }
 

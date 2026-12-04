@@ -303,21 +303,26 @@ void DynOS_Tex_Update() {
 // Import
 //
 
+// Runs for every texture import (hundreds per frame): look up with find(), since
+// operator[] inserted an empty entry for every texture ever drawn and the maps kept growing.
 static DataNode<TexData> *DynOS_Tex_RetrieveNode(void *aPtr) {
     {
-        auto _LuaOverrideTexture = DynosOverrideLuaTextures()[(const Texture*)aPtr];
-        if (_LuaOverrideTexture && _LuaOverrideTexture->node) {
-            return _LuaOverrideTexture->node;
+        auto& _LuaOverrideTextures = DynosOverrideLuaTextures();
+        auto _LuaOverrideTexture = _LuaOverrideTextures.find((const Texture*)aPtr);
+        if (_LuaOverrideTexture != _LuaOverrideTextures.end() && _LuaOverrideTexture->second && _LuaOverrideTexture->second->node) {
+            return _LuaOverrideTexture->second->node;
         }
-        auto _LuaOverrideTexData = DynosOverrideLuaTexData()[(DataNode<TexData>*)aPtr];
-        if (_LuaOverrideTexData && _LuaOverrideTexData->node) {
-            return _LuaOverrideTexData->node;
+        auto& _LuaOverrideTexDatas = DynosOverrideLuaTexData();
+        auto _LuaOverrideTexData = _LuaOverrideTexDatas.find((DataNode<TexData>*)aPtr);
+        if (_LuaOverrideTexData != _LuaOverrideTexDatas.end() && _LuaOverrideTexData->second && _LuaOverrideTexData->second->node) {
+            return _LuaOverrideTexData->second->node;
         }
     }
 
-    auto _Override = DynosOverrideTextures()[(const Texture*)aPtr];
-    if (_Override && _Override->node) {
-        return _Override->node;
+    auto& _Overrides = DynosOverrideTextures();
+    auto _Override = _Overrides.find((const Texture*)aPtr);
+    if (_Override != _Overrides.end() && _Override->second && _Override->second->node) {
+        return _Override->second->node;
     }
 
     auto& _ValidTextures = DynosValidTextures();
