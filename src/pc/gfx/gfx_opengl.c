@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 
 #ifndef _LANGUAGE_C
 # define _LANGUAGE_C
@@ -31,6 +32,8 @@
 #include "../configfile.h"
 #include "gfx_cc.h"
 #include "gfx_rendering_api.h"
+#include "gfx_opengl.h"
+#include "gfx_opengl_rt.h"
 #include "gfx_pc.h"
 #include "pc/utils/misc.h"
 
@@ -38,11 +41,14 @@ void gfx_get_dimensions(uint32_t *width, uint32_t *height);
 
 #define TEX_CACHE_STEP 512
 
+// With the render thread (gfx_rthread.c), hash / num_inputs / used_textures belong to the game
+// thread (gfx_opengl_alloc_shader) and every other field to the GL thread (gfx_opengl_build_shader).
 struct ShaderProgram {
     uint64_t hash;
     GLuint opengl_program_id;
     uint8_t num_inputs;
     bool used_textures[2];
+    bool gl_used_textures[2]; // GL thread's copy of used_textures
     uint8_t num_floats;
     GLint attrib_locations[7];
     GLint uniform_locations[9];
@@ -88,6 +94,33 @@ static uint32_t frame_count;
 
 extern bool gGfxLegacy; // gfx_pc.c: old code paths (A/B test)
 
+// Game state the GL calls read (uniforms, test switch). Normally copied from the game's globals
+// when a program is loaded and when a frame starts; with the render thread the game thread
+// records the values with the calls and the replay sets them (gfx_opengl_set_globals).
+static struct GfxOpenGLGlobals gl_globals;
+static bool gl_globals_external;
+
+void gfx_opengl_capture_globals(struct GfxOpenGLGlobals *g) {
+    memcpy(g->vertex_color, gVertexColor, sizeof(g->vertex_color));
+    memcpy(g->shader_flags, gShaderFlags, sizeof(g->shader_flags));
+    memcpy(g->shader_flag_values, gShaderFlagValues, sizeof(g->shader_flag_values));
+    g->filtering = (int)configFiltering;
+    g->legacy = gGfxLegacy;
+}
+
+void gfx_opengl_set_globals(const struct GfxOpenGLGlobals *g) {
+    gl_globals = *g;
+    gl_globals_external = true;
+}
+
+void gfx_opengl_use_game_globals(void) {
+    gl_globals_external = false;
+}
+
+static inline void gfx_opengl_refresh_globals(void) {
+    if (!gl_globals_external) { gfx_opengl_capture_globals(&gl_globals); }
+}
+
 // Vertex streaming. With GL_EXT/ARB_buffer_storage the vertex buffer is one persistent,
 // coherent mapping split in segments, one per frame, each guarded by a fence; every batch
 // is copied to the next free spot and drawn with glDrawArrays(first), so the per-program
@@ -106,6 +139,7 @@ typedef void (APIENTRY *BufferStorageFn)(GLenum target, GLsizeiptr size, const v
 #define RING_SEGMENTS 4
 #define RING_SEGMENT_SIZE (2 * 1024 * 1024)
 static bool use_vaos;
+static bool gl_is_adreno; // GL_RENDERER: Qualcomm Adreno (see size_uniform in gfx_opengl_build_shader)
 static uint8_t *ring_ptr;      // NULL: no persistent mapping
 static size_t ring_pos;        // absolute byte offset of the next write
 static int ring_seg;
@@ -166,39 +200,40 @@ static void gfx_opengl_bind_vao(GLuint vao) {
 }
 
 static inline void gfx_opengl_set_shader_uniforms(struct ShaderProgram *prg) {
-    bool force = gGfxLegacy;
+    bool force = gl_globals.legacy;
     if (prg->used_noise && (force || prg->u.frame_count != (float)frame_count)) {
         prg->u.frame_count = (float)frame_count;
         glUniform1f(prg->uniform_locations[4], (float)frame_count);
     }
     if (prg->used_lightmap) {
-        GLfloat c[3] = { gVertexColor[0] / 255.0f, gVertexColor[1] / 255.0f, gVertexColor[2] / 255.0f };
+        const uint8_t *vc = gl_globals.vertex_color;
+        GLfloat c[3] = { vc[0] / 255.0f, vc[1] / 255.0f, vc[2] / 255.0f };
         if (force || memcmp(c, prg->u.lightmap, sizeof(c))) {
             memcpy(prg->u.lightmap, c, sizeof(c));
             glUniform3f(prg->uniform_locations[5], c[0], c[1], c[2]);
         }
     }
     if (prg->world_geometry) {
-        if (force || memcmp(prg->u.flags, gShaderFlags, sizeof(prg->u.flags))) {
-            memcpy(prg->u.flags, gShaderFlags, sizeof(prg->u.flags));
-            glUniform1iv(prg->uniform_locations[6], SHADER_FLAG_MAX, gShaderFlags);
+        if (force || memcmp(prg->u.flags, gl_globals.shader_flags, sizeof(prg->u.flags))) {
+            memcpy(prg->u.flags, gl_globals.shader_flags, sizeof(prg->u.flags));
+            glUniform1iv(prg->uniform_locations[6], SHADER_FLAG_MAX, gl_globals.shader_flags);
         }
-        if (force || memcmp(prg->u.flag_values, gShaderFlagValues, sizeof(prg->u.flag_values))) {
-            memcpy(prg->u.flag_values, gShaderFlagValues, sizeof(prg->u.flag_values));
-            glUniform1fv(prg->uniform_locations[7], SHADER_FLAG_MAX, gShaderFlagValues);
+        if (force || memcmp(prg->u.flag_values, gl_globals.shader_flag_values, sizeof(prg->u.flag_values))) {
+            memcpy(prg->u.flag_values, gl_globals.shader_flag_values, sizeof(prg->u.flag_values));
+            glUniform1fv(prg->uniform_locations[7], SHADER_FLAG_MAX, gl_globals.shader_flag_values);
         }
     }
 
-    if (prg->uniform_locations[8] >= 0 && (force || prg->u.filter != (GLint)configFiltering)) {
-        prg->u.filter = (GLint)configFiltering;
-        glUniform1i(prg->uniform_locations[8], configFiltering);
+    if (prg->uniform_locations[8] >= 0 && (force || prg->u.filter != (GLint)gl_globals.filtering)) {
+        prg->u.filter = (GLint)gl_globals.filtering;
+        glUniform1i(prg->uniform_locations[8], gl_globals.filtering);
     }
 }
 
 static inline void gfx_opengl_set_texture_uniforms(struct ShaderProgram *prg, const int tile) {
-    if (prg && prg->used_textures[tile] && opengl_tex[tile]) {
+    if (prg && prg->gl_used_textures[tile] && opengl_tex[tile]) {
         struct GLTexture *t = opengl_tex[tile];
-        bool force = gGfxLegacy;
+        bool force = gl_globals.legacy;
         if (prg->uniform_locations[tile*2 + 0] >= 0 && (force || prg->u.tex_size[tile][0] != t->size[0] || prg->u.tex_size[tile][1] != t->size[1])) {
             prg->u.tex_size[tile][0] = t->size[0];
             prg->u.tex_size[tile][1] = t->size[1];
@@ -225,6 +260,7 @@ static void gfx_opengl_unload_shader(struct ShaderProgram *old_prg) {
 }
 
 static void gfx_opengl_load_shader(struct ShaderProgram *new_prg) {
+    gfx_opengl_refresh_globals();
     opengl_prg = new_prg;
     glUseProgram(new_prg->opengl_program_id);
     if (use_vaos) {
@@ -365,9 +401,28 @@ static void append_formula(char *buf, size_t *len, uint8_t* cmd, bool do_single,
     #define VARYING_FS "varying"
 #endif
 
-static struct ShaderProgram *gfx_opengl_create_and_load_new_shader(struct ColorCombiner* cc) {
+// Game-thread half of a new program: the pool slot and what gfx_pc reads back (lookup_shader,
+// shader_get_info). No GL calls.
+struct ShaderProgram *gfx_opengl_alloc_shader(struct ColorCombiner *cc) {
     struct CCFeatures ccf = { 0 };
     gfx_cc_get_features(cc, &ccf);
+
+    struct ShaderProgram *prg = &shader_program_pool[shader_program_pool_index];
+    shader_program_pool_index = (shader_program_pool_index + 1) % CC_MAX_SHADERS;
+    if (shader_program_pool_size < CC_MAX_SHADERS) { shader_program_pool_size++; }
+
+    prg->hash = cc->hash;
+    prg->num_inputs = ccf.num_inputs;
+    prg->used_textures[0] = ccf.used_textures[0];
+    prg->used_textures[1] = ccf.used_textures[1];
+    return prg;
+}
+
+// GL half: compiles cc into prg (from gfx_opengl_alloc_shader; an evicted program in that slot
+// is freed) and loads it.
+void gfx_opengl_build_shader(struct ShaderProgram *prg, const struct ColorCombiner *cc) {
+    struct CCFeatures ccf = { 0 };
+    gfx_cc_get_features((struct ColorCombiner *)cc, &ccf);
 
     bool opt_alpha = cc->cm.use_alpha;
     bool opt_fog = cc->cm.use_fog;
@@ -380,7 +435,10 @@ static struct ShaderProgram *gfx_opengl_create_and_load_new_shader(struct ColorC
     bool three_point = cc->cm.three_point;
 #ifdef USE_GLES
     const char *tex_fn = "texture";
-    bool size_uniform = !spec;      // GLSL ES 3.00 has textureSize()
+    // GLSL ES 3.00 has textureSize(). For the 3-point filter on an Adreno a size uniform is faster
+    // (+5% uncapped on an Adreno 619 in the same-run A/B, before the 2-fetch filter); on a Mali-G615
+    // it was slower (-4%), so there it stays textureSize().
+    bool size_uniform = !spec || (three_point && gl_is_adreno && !cc->cm.exp_old);
 #else
     const char *tex_fn = "texture2D";
     bool size_uniform = !spec || three_point;
@@ -494,10 +552,25 @@ static struct ShaderProgram *gfx_opengl_create_and_load_new_shader(struct ColorC
         append_line(fs_buf, &fs_len, "vec4 filter3point(in sampler2D tex, in vec2 texCoord, in vec2 texSize) {");
         append_line(fs_buf, &fs_len, "    vec2 offset = fract(texCoord*texSize - vec2(0.5));");
         append_line(fs_buf, &fs_len, "    offset -= step(1.0, offset.x + offset.y);");
-        append_line(fs_buf, &fs_len, "    vec4 c0 = TEX_OFFSET(offset);");
-        append_line(fs_buf, &fs_len, "    vec4 c1 = TEX_OFFSET(vec2(offset.x - sign(offset.x), offset.y));");
-        append_line(fs_buf, &fs_len, "    vec4 c2 = TEX_OFFSET(vec2(offset.x, offset.y - sign(offset.y)));");
-        append_line(fs_buf, &fs_len, "    return c0 + abs(offset.x)*(c1-c0) + abs(offset.y)*(c2-c0);");
+        if (spec) {
+            // The same blend of the 3 texels from 2 fetches. The corner texel C and its neighbours X
+            // and Y (along x, y) weigh 1 - w.x - w.y, w.x and w.y. A bilinear fetch on C's row at
+            // s = w.x + w.y texels towards X is C + s (X - C), one on its column C + s (Y - C); their
+            // mix by w.x / s and w.y / s is C + w.x (X - C) + w.y (Y - C). Only the texture unit's
+            // lerp weight (fixed-point) differs from the 3 point fetches it replaces.
+            append_line(fs_buf, &fs_len, "    vec2 w = abs(offset);");
+            append_line(fs_buf, &fs_len, "    float s = w.x + w.y;");
+            append_line(fs_buf, &fs_len, "    vec2 c = texCoord - offset/texSize;");
+            append_line(fs_buf, &fs_len, "    vec2 d = sign(offset) * s / texSize;");
+            fs_len += sprintf(fs_buf + fs_len, "    vec4 a = %s(tex, c + vec2(d.x, 0.0));\n", tex_fn);
+            fs_len += sprintf(fs_buf + fs_len, "    vec4 b = %s(tex, c + vec2(0.0, d.y));\n", tex_fn);
+            append_line(fs_buf, &fs_len, "    return s > 0.0 ? (w.x * a + w.y * b) / s : a;");
+        } else {
+            append_line(fs_buf, &fs_len, "    vec4 c0 = TEX_OFFSET(offset);");
+            append_line(fs_buf, &fs_len, "    vec4 c1 = TEX_OFFSET(vec2(offset.x - sign(offset.x), offset.y));");
+            append_line(fs_buf, &fs_len, "    vec4 c2 = TEX_OFFSET(vec2(offset.x, offset.y - sign(offset.y)));");
+            append_line(fs_buf, &fs_len, "    return c0 + abs(offset.x)*(c1-c0) + abs(offset.y)*(c2-c0);");
+        }
         append_line(fs_buf, &fs_len, "}");
     }
     if ((ccf.used_textures[0] || ccf.used_textures[1]) && !spec) {
@@ -778,9 +851,6 @@ static struct ShaderProgram *gfx_opengl_create_and_load_new_shader(struct ColorC
 
     size_t cnt = 0;
 
-    struct ShaderProgram *prg = &shader_program_pool[shader_program_pool_index];
-    shader_program_pool_index = (shader_program_pool_index + 1) % CC_MAX_SHADERS;
-    if (shader_program_pool_size < CC_MAX_SHADERS) { shader_program_pool_size++; }
     if (prg->opengl_program_id) { // slot reused: free the evicted program
         if (prg == opengl_prg) { opengl_prg = NULL; }
         glDeleteProgram(prg->opengl_program_id);
@@ -826,11 +896,9 @@ static struct ShaderProgram *gfx_opengl_create_and_load_new_shader(struct ColorC
         ++cnt;
     }
 
-    prg->hash = cc->hash;
     prg->opengl_program_id = shader_program;
-    prg->num_inputs = ccf.num_inputs;
-    prg->used_textures[0] = ccf.used_textures[0];
-    prg->used_textures[1] = ccf.used_textures[1];
+    prg->gl_used_textures[0] = ccf.used_textures[0];
+    prg->gl_used_textures[1] = ccf.used_textures[1];
     prg->num_floats = num_floats;
     prg->num_attribs = cnt;
 
@@ -881,7 +949,11 @@ static struct ShaderProgram *gfx_opengl_create_and_load_new_shader(struct ColorC
     prg->uniform_locations[8] = glGetUniformLocation(shader_program, "uFilter");
 
     gfx_opengl_load_shader(prg);
+}
 
+static struct ShaderProgram *gfx_opengl_create_and_load_new_shader(struct ColorCombiner* cc) {
+    struct ShaderProgram *prg = gfx_opengl_alloc_shader(cc);
+    gfx_opengl_build_shader(prg, cc);
     return prg;
 }
 
@@ -912,6 +984,10 @@ static GLuint gfx_opengl_new_texture(void) {
     }
     glGenTextures(1, &tex_cache[num_textures].gltex);
     return num_textures++;
+}
+
+uint32_t gfx_opengl_texture_count(void) {
+    return (uint32_t)num_textures;
 }
 
 static void gfx_opengl_select_texture(int tile, GLuint texture_id) {
@@ -990,7 +1066,7 @@ static void gfx_opengl_set_use_alpha(bool use_alpha) {
 static void gfx_opengl_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
     //printf("flushing %d tris\n", buf_vbo_num_tris);
     size_t bytes = sizeof(float) * buf_vbo_len;
-    if (ring_ptr && !gGfxLegacy && opengl_prg) {
+    if (ring_ptr && !gl_globals.legacy && opengl_prg) {
         gfx_opengl_bind_vao(opengl_prg->vao);
         GLint first = ring_alloc(bytes, opengl_prg->num_floats * sizeof(float));
         memcpy(ring_ptr + (size_t)first * opengl_prg->num_floats * sizeof(float), buf_vbo, bytes);
@@ -1012,6 +1088,23 @@ static void gfx_opengl_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_
     }
     glBufferData(GL_ARRAY_BUFFER, bytes, buf_vbo, GL_STREAM_DRAW);
     glDrawArrays(GL_TRIANGLES, 0, 3 * buf_vbo_num_tris);
+}
+
+// Without the vertex ring (no buffer storage: the Android emulator, GLES 3.0 phones without the
+// extension) the render thread can upload a whole frame's vertices at once: each batch at a
+// multiple of its vertex size, drawn with glDrawArrays(first) as with the ring. One glBufferData
+// a frame instead of one a batch (on the emulator every GL call is a message to the host).
+bool gfx_opengl_frame_upload_wanted(void) {
+    return ring_ptr == NULL && !gl_globals.legacy;
+}
+
+void gfx_opengl_upload_frame_vertices(const void *data, size_t bytes) {
+    glBufferData(GL_ARRAY_BUFFER, bytes, data, GL_STREAM_DRAW);
+}
+
+void gfx_opengl_draw_uploaded(size_t first_vertex, size_t num_tris) {
+    if (use_vaos && opengl_prg) { gfx_opengl_bind_vao(opengl_prg->vao); }
+    glDrawArrays(GL_TRIANGLES, (GLint)first_vertex, 3 * num_tris);
 }
 
 static inline bool gl_version_is_supported(int major, int minor, bool is_es) {
@@ -1089,7 +1182,9 @@ static void gfx_opengl_init(void) {
             glBindBuffer(GL_ARRAY_BUFFER, opengl_vbo);
         }
     }
-    SDL_Log("gfx_opengl: GL%s %d.%d, %s, vertex %s", is_es ? " ES" : "", vmajor, vminor,
+    const char *renderer = (const char *)glGetString(GL_RENDERER);
+    gl_is_adreno = renderer && strstr(renderer, "Adreno") != NULL;
+    SDL_Log("gfx_opengl: %s, GL%s %d.%d, %s, vertex %s", renderer ? renderer : "?", is_es ? " ES" : "", vmajor, vminor,
            use_vaos ? "VAO per program" : "attributes per program", ring_ptr ? "ring (persistent mapping)" : "glBufferData per batch");
 
     glDepthFunc(GL_LEQUAL);
@@ -1111,6 +1206,7 @@ static void gfx_opengl_on_resize(void) {
 }
 
 static void gfx_opengl_start_frame(void) {
+    gfx_opengl_refresh_globals();
     frame_count++;
     if (ring_ptr) { ring_next_segment(); }
 

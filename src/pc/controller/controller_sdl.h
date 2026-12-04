@@ -1,6 +1,7 @@
 #ifndef CONTROLLER_SDL_H
 #define CONTROLLER_SDL_H
 
+#include <stdbool.h>
 #include "controller_api.h"
 
 #define VK_BASE_SDL_GAMEPAD 0x1000
@@ -12,5 +13,8 @@
 #define MWHEELDOWN  0x40
 
 extern struct ControllerAPI controller_sdl;
+
+// Starts the SDL subsystems the controllers need, once (controller_sdl.c); false if SDL refused.
+bool controller_sdl_init_subsystems(void);
 
 #endif

@@ -37,6 +37,7 @@
 #include "pc/gfx/gfx_cc.h"
 #include "pc/gfx/gfx_pc.h"
 #include "pc/gfx/gfx_rendering_api.h"
+#include "pc/gfx/gfx_rthread.h"
 #include "pc/gfx/gfx_screen_config.h"
 #include "pc/gfx/gfx_window_manager_api.h"
 
@@ -304,6 +305,104 @@ static void gfx_generate_cc(struct ColorCombiner *cc) {
     gfx_cc_print(cc);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Combiners met at run time, kept between sessions (shader_combiners.bin in the user folder) and
+// built at start-up after gfx_cc_precomp's list. A program build costs 1-24 ms on an Adreno 619
+// (the driver's own cache is emptied by every app update), and a combiner first met in a level
+// was built in that level's first frames: those frames were late.
+#define CC_SEEN_FILE "shader_combiners.bin"
+#define CC_SEEN_MAGIC 0x31434353u // "SCC1": change it when what CombineMode's bytes mean changes (the programs
+                                  // are made from them at start-up, so a change of the shader generator is no reason)
+#define CC_SEEN_MAX 256
+#define CC_SEEN_FLAGS 0x1FFu      // the CombineMode flag bits kept (not exp_old, bit 9: a perf A/B variant)
+
+struct CcSeenEntry {
+    uint8_t values[16]; // CombineMode.all_values (CC_* per combiner input)
+    uint32_t flags;     // CombineMode.flags
+};
+static struct CcSeenEntry sCcSeenEntries[CC_SEEN_MAX];
+static int sCcSeenCount = 0;
+// open from start-up on: opening a file under /sdcard costs ~5 ms on Android 11 (FUSE), too much
+// for the frame that meets a new combiner; a write there is a fraction of that
+static FILE *sCcSeenFile;
+
+static struct ColorCombiner *gfx_lookup_or_create_color_combiner(struct CombineMode* cm);
+
+static bool cc_seen_entry_valid(const struct CcSeenEntry *e) {
+    for (int i = 0; i < 16; i++) {
+        if (e->values[i] >= CC_ENUM_MAX) { return false; }
+    }
+    return (e->flags & ~CC_SEEN_FLAGS) == 0 && (e->flags & 0x100u); // spec programs only (not the test paths)
+}
+
+// start-up: the valid entries of the file (built by gfx_precomp_step); the file stays closed until then
+static int sCcSeenLoaded = 0;
+static bool sCcSeenValid = true;
+
+static void gfx_cc_seen_read(void) {
+    FILE *f = fopen(fs_get_write_path(CC_SEEN_FILE), "rb");
+    if (!f) { return; }
+    uint32_t magic = 0;
+    sCcSeenValid = fread(&magic, sizeof(magic), 1, f) == 1 && magic == CC_SEEN_MAGIC;
+    while (sCcSeenValid && sCcSeenLoaded < CC_SEEN_MAX && fread(&sCcSeenEntries[sCcSeenLoaded], sizeof(sCcSeenEntries[0]), 1, f) == 1) {
+        if (!cc_seen_entry_valid(&sCcSeenEntries[sCcSeenLoaded])) { sCcSeenValid = false; break; } // another format or a damaged file: what came before it
+        sCcSeenLoaded++;
+    }
+    fclose(f);
+}
+
+static void gfx_cc_seen_build_item(int i) {
+    struct CombineMode *cm = &rdp.combine_mode;
+    memset(cm, 0, sizeof(*cm));
+    memcpy(cm->all_values, sCcSeenEntries[i].values, sizeof(cm->all_values));
+    cm->flags = sCcSeenEntries[i].flags;
+    if (configFiltering != 2) { cm->three_point = 0; } // kept as met, built for the filter set now
+    gfx_lookup_or_create_color_combiner(cm);
+}
+
+// written again from its valid entries (a session killed in the middle of a write leaves a part of
+// one at the end), then kept open for the combiners this session meets first
+static void gfx_cc_seen_open_for_new(void) {
+    uint32_t magic = CC_SEEN_MAGIC;
+    sCcSeenFile = fopen(fs_get_write_path(CC_SEEN_FILE), "wb");
+    if (sCcSeenFile && (fwrite(&magic, sizeof(magic), 1, sCcSeenFile) != 1
+                        || fwrite(sCcSeenEntries, sizeof(sCcSeenEntries[0]), sCcSeenLoaded, sCcSeenFile) != (size_t)sCcSeenLoaded
+                        || fflush(sCcSeenFile) != 0)) {
+        fclose(sCcSeenFile);
+        sCcSeenFile = NULL;
+    }
+    sCcSeenCount = sCcSeenLoaded;
+}
+
+static void gfx_cc_seen_add(const struct CombineMode *cm) {
+    if (!sCcSeenFile || sCcSeenCount >= CC_SEEN_MAX) { return; }
+    struct CcSeenEntry *e = &sCcSeenEntries[sCcSeenCount];
+    memcpy(e->values, cm->all_values, sizeof(e->values));
+    e->flags = cm->flags;
+    if (!cc_seen_entry_valid(e)) { return; }
+    if (fwrite(e, sizeof(*e), 1, sCcSeenFile) != 1 || fflush(sCcSeenFile) != 0) {
+        fclose(sCcSeenFile);
+        sCcSeenFile = NULL;
+        return;
+    }
+    sCcSeenCount++;
+}
+
+// Pool slots by CombineMode hash (open addressing): the pool holds 70-150 combiners from start-up
+// on, and every switch of combiner searched it from the start.
+#define CC_INDEX_SIZE 1024 // power of 2, at least twice CC_MAX_SHADERS
+static uint16_t sCcIndex[CC_INDEX_SIZE]; // pool slot + 1; 0: empty
+
+static inline uint32_t cc_index_home(uint64_t hash) {
+    return (uint32_t)((hash * 0x9E3779B97F4A7C15ULL) >> 54); // top 10 bits
+}
+
+static void cc_index_insert(uint64_t hash, uint16_t slot) {
+    uint32_t i = cc_index_home(hash);
+    while (sCcIndex[i]) { i = (i + 1) & (CC_INDEX_SIZE - 1); }
+    sCcIndex[i] = slot + 1;
+}
+
 static struct ColorCombiner *gfx_lookup_or_create_color_combiner(struct CombineMode* cm) {
     combine_mode_update_hash(cm);
 
@@ -312,20 +411,37 @@ static struct ColorCombiner *gfx_lookup_or_create_color_combiner(struct CombineM
         return prev_combiner;
     }
 
-    for (size_t i = 0; i < color_combiner_pool_size; i++) {
-        if (color_combiner_pool[i].cm.hash == cm->hash) {
-            return prev_combiner = &color_combiner_pool[i];
+    if (!(gPerfExperimentOff & 1)) {
+        for (uint32_t i = cc_index_home(cm->hash); sCcIndex[i]; i = (i + 1) & (CC_INDEX_SIZE - 1)) {
+            struct ColorCombiner *c = &color_combiner_pool[sCcIndex[i] - 1];
+            if (c->cm.hash == cm->hash) { return prev_combiner = c; }
+        }
+    } else { // perf A/B (bit 0): the old search
+        for (size_t i = 0; i < color_combiner_pool_size; i++) {
+            if (color_combiner_pool[i].cm.hash == cm->hash) {
+                return prev_combiner = &color_combiner_pool[i];
+            }
         }
     }
 
     gfx_flush();
 
-    struct ColorCombiner *comb = &color_combiner_pool[color_combiner_pool_index];
+    uint16_t slot = color_combiner_pool_index;
+    bool reused = color_combiner_pool_size == CC_MAX_SHADERS;
+    struct ColorCombiner *comb = &color_combiner_pool[slot];
     color_combiner_pool_index = (color_combiner_pool_index + 1) % CC_MAX_SHADERS;
     if (color_combiner_pool_size < CC_MAX_SHADERS) { color_combiner_pool_size++; }
 
     memcpy(&comb->cm, cm, sizeof(struct CombineMode));
     gfx_generate_cc(comb);
+    gfx_cc_seen_add(&comb->cm);
+
+    if (reused) { // a slot taken over drops its old combiner: index the pool again (rare)
+        memset(sCcIndex, 0, sizeof(sCcIndex));
+        for (uint16_t i = 0; i < color_combiner_pool_size; i++) { cc_index_insert(color_combiner_pool[i].cm.hash, i); }
+    } else {
+        cc_index_insert(comb->cm.hash, slot);
+    }
 
     return prev_combiner = comb;
 }
@@ -790,6 +906,20 @@ static OPTIMIZE_O3 void gfx_local_to_world_space(VEC_OUT Vec3f pos, VEC_OUT Vec3
 static void OPTIMIZE_O3 gfx_sp_vertex(size_t n_vertices, size_t dest_index, const Vtx *vertices, bool luaVertexColor) {
     if (!vertices) { return; }
 
+#if defined(__GNUC__) || defined(__clang__)
+    // The vertices lie all over the level's and the models' data, out of the cache when a frame gets
+    // to them: on a phone's slow cores a fifth of this function's time was the wait for the first
+    // read of each one. Ask for this load's and for as many after it now: a display list goes through
+    // its vertex arrays in order, so the next load mostly begins where this one ends. (A hint only:
+    // nothing is read, addresses past the data are harmless.) Display list time on a slow core -4.4%
+    // (phone) and -2.0% (tablet), on a fast core no change.
+    if (!gGfxLegacy) {
+        const char *p = (const char *) vertices;
+        const char *end = p + 2 * n_vertices * sizeof(Vtx);
+        for (p += 64; p < end; p += 64) { __builtin_prefetch(p); }
+    }
+#endif
+
     Vec3f globalLightCached[2];
     Vec3f vertexColorCached;
     if ((rsp.geometry_mode & G_LIGHTING) && !(rsp.geometry_mode & G_LIGHT_MAP_EXT)) {
@@ -1191,9 +1321,11 @@ static void OPTIMIZE_O3 gfx_sp_tri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t 
         cm->spec = 1;
         cm->three_point = configFiltering == 2 && (rdp.other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT;
         cm->world_geometry &= sShaderFlagsActive;
+        cm->exp_old = cm->three_point && (gPerfExperimentOff & 2) != 0;
     } else {
         cm->spec = 0;
         cm->three_point = 0;
+        cm->exp_old = 0;
     }
 
     if (cm->texture_edge) {
@@ -2006,13 +2138,24 @@ static void OPTIMIZE_O3 gfx_run_dl(Gfx* cmd) {
             case G_SETFILLCOLOR:
                 gfx_dp_set_fill_color(cmd->words.w1);
                 break;
-            case G_SETCOMBINE:
-                gfx_dp_set_combine_mode(
-                    color_comb_rgb  (C0(20, 4), C1(28, 4), C0(15, 5), C1(15, 3), 0),
-                    color_comb_alpha(C0(12, 3), C1(12, 3), C0(9, 3),  C1(9, 3),  0),
-                    color_comb_rgb  (C0(5, 4),  C1(24, 4), C0(0, 5),  C1(6, 3),  1),
-                    color_comb_alpha(C1(21, 3), C1(3, 3),  C1(18, 3), C1(0, 3),  1));
+            case G_SETCOMBINE: {
+                // the 4 combiner words depend on the command's 56 bits only (w0 bits 0-23, w1 bits 0-31):
+                // decoded once per distinct command, kept direct-mapped
+                struct CombineDecoded { uint64_t key; uint32_t words[4]; bool valid; };
+                static struct CombineDecoded sDecoded[64];
+                uint64_t key = ((uint64_t)(cmd->words.w0 & 0xFFFFFF) << 32) | (uint32_t)cmd->words.w1;
+                struct CombineDecoded *d = &sDecoded[(uint32_t)((key * 0x9E3779B97F4A7C15ULL) >> 58)];
+                if (!d->valid || d->key != key || (gPerfExperimentOff & 1)) {
+                    d->words[0] = color_comb_rgb  (C0(20, 4), C1(28, 4), C0(15, 5), C1(15, 3), 0);
+                    d->words[1] = color_comb_alpha(C0(12, 3), C1(12, 3), C0(9, 3),  C1(9, 3),  0);
+                    d->words[2] = color_comb_rgb  (C0(5, 4),  C1(24, 4), C0(0, 5),  C1(6, 3),  1);
+                    d->words[3] = color_comb_alpha(C1(21, 3), C1(3, 3),  C1(18, 3), C1(0, 3),  1);
+                    d->key = key;
+                    d->valid = true;
+                }
+                gfx_dp_set_combine_mode(d->words[0], d->words[1], d->words[2], d->words[3]);
                 break;
+            }
             // G_SETPRIMCOLOR, G_CCMUX_PRIMITIVE, G_ACMUX_PRIMITIVE, is used by Goddard
             // G_CCMUX_TEXEL1, LOD_FRACTION is used in Bowser room 1
             case G_TEXRECT:
@@ -2118,6 +2261,53 @@ void gfx_get_dimensions(uint32_t *width, uint32_t *height) {
     }
 }
 
+// The start-up programs: gfx_cc_precomp's list, then those of earlier sessions (shader_combiners.bin)
+// The programs known to be needed at start-up: gfx_cc_precomp's list, then the combiners of earlier
+// sessions (shader_combiners.bin). gfx_precomp_step records up to maxItems of them (with the render
+// thread: queued, built there before the frame they are recorded in), so that the loading screen
+// spreads them over its frames instead of one frame waiting for all of them (a Galaxy Tab's loading
+// screen held one frame 2 refreshes longer); gfx_precomp_programs() does the rest at once.
+static size_t sPrecompNext;
+static bool sPrecompStarted, sPrecompDone;
+static uint64_t sPrecompT0;
+static uint32_t sPrecompCompiles0;
+static int sPrecompSteps;
+
+bool gfx_precomp_step(size_t maxItems) {
+    if (sPrecompDone) { return true; }
+    if (!sPrecompStarted) {
+        sPrecompStarted = true;
+        sPrecompT0 = perf_now_ns();
+        sPrecompCompiles0 = gPerfCounters.shader_compiles;
+        gfx_cc_seen_read();
+    }
+    size_t listCount = gfx_cc_precomp_count();
+    size_t total = listCount + (size_t)sCcSeenLoaded;
+    for (size_t k = 0; k < maxItems && sPrecompNext < total; k++, sPrecompNext++) {
+        if (sPrecompNext < listCount) {
+            gfx_cc_precomp_item(sPrecompNext);
+        } else {
+            gfx_cc_seen_build_item((int)(sPrecompNext - listCount));
+        }
+    }
+    sPrecompSteps++;
+    if (sPrecompNext < total) { return false; }
+
+    sPrecompDone = true;
+    gfx_cc_seen_open_for_new();
+    char line[224];
+    snprintf(line, sizeof(line), "shader combiners: %u start-up programs (%d combiners from %s) %s in %d step(s), %.1f ms%s%s",
+             gPerfCounters.shader_compiles - sPrecompCompiles0, sCcSeenLoaded, CC_SEEN_FILE,
+             gfx_rthread_active() ? "queued for the render thread" : "built", sPrecompSteps, (perf_now_ns() - sPrecompT0) / 1e6,
+             sCcSeenValid ? "" : ", rest of the file not valid", sCcSeenFile ? "" : ", not writable: new ones not kept");
+    perf_log_line(line);
+    return true;
+}
+
+void gfx_precomp_programs(void) {
+    gfx_precomp_step(SIZE_MAX);
+}
+
 void gfx_init(struct GfxWindowManagerAPI *wapi, struct GfxRenderingAPI *rapi, const char *window_title) {
     gfx_wapi = wapi;
     gfx_rapi = rapi;
@@ -2126,7 +2316,20 @@ void gfx_init(struct GfxWindowManagerAPI *wapi, struct GfxRenderingAPI *rapi, co
     sZIsFrom0To1 = gfx_rapi->z_is_from_0_to_1();
     for (int i = 0; i < 256; i++) { sU8ToF[i] = i / 255.0f; }
 
-    gfx_cc_precomp();
+    // The programs known to be needed are not built here, before the loading starts (53-291 ms on an
+    // Adreno 619 warm / after an update, 0.3-2.3 s on the Android emulator): the loading screen records a
+    // few per frame (gfx_precomp_step) and the render thread builds them while the game loads.
+    // SM64_PRECOMP_EARLY / debug.sm64.precompearly 1: all here, as before (A/B).
+    bool precompEarly = perf_read_setting("SM64_PRECOMP_EARLY", "debug.sm64.precompearly", 0) != 0;
+    if (precompEarly) { gfx_precomp_programs(); }
+
+    // OpenGL through SDL: replay the GL calls and present on a render thread (gfx_rthread.h)
+    extern struct GfxRenderingAPI gfx_opengl_api;
+    extern struct GfxWindowManagerAPI gfx_sdl;
+    if (rapi == &gfx_opengl_api && wapi == &gfx_sdl && gfx_rthread_wanted()) {
+        gfx_rapi = gfx_rthread_start(rapi);
+    }
+
 
     gGfxInited = true;
 }
@@ -2186,38 +2389,66 @@ void gfx_end_frame_render(void) {
     gfx_rapi->end_frame();
 }
 
-// Test (SM64_AB=1): render this frame's display list with the old and the new code paths
-// and compare the pictures. Both must match exactly; prints a line per tested frame.
-void gfx_ab_test_frame(Gfx *commands) {
+// Test (SM64_AB / debug.sm64.abtest, render thread off): render this frame's display list with the
+// old and the new code paths and compare the pictures; a line per tested frame. Mode 1: the legacy
+// renderer paths (gGfxLegacy) against the new ones, which must match exactly. Mode 2: the old and
+// new side of the program change under test (gPerfExperimentOff bit 1, CombineMode.exp_old).
+void gfx_ab_test_frame(Gfx *commands, int mode) {
     extern bool gfx_opengl_read_pixels(uint8_t *buf, uint32_t w, uint32_t h);
+    if (gfx_rthread_active()) { return; } // reads pixels back: needs the GL context here
     uint32_t w = gfx_current_dimensions.width + 2 * gfx_current_dimensions.x_adjust_4by3;
     uint32_t h = gfx_current_dimensions.height;
     uint8_t *a = malloc((size_t)w * h * 4);
     uint8_t *b = malloc((size_t)w * h * 4);
     bool legacy = gGfxLegacy;
+    unsigned expOff = gPerfExperimentOff;
     if (a && b) {
-        gGfxLegacy = true;
+        if (mode == 2) { gPerfExperimentOff |= 2; } else { gGfxLegacy = true; }
         gfx_run(commands);
         gfx_end_frame_render();
         bool okA = gfx_opengl_read_pixels(a, w, h);
-        gGfxLegacy = false;
+        if (mode == 2) { gPerfExperimentOff &= ~2u; } else { gGfxLegacy = false; }
         gfx_run(commands);
         gfx_end_frame_render();
         bool okB = gfx_opengl_read_pixels(b, w, h);
-        uint32_t diff = 0, maxd = 0;
+        uint32_t diff = 0, maxd = 0, d1 = 0, d2 = 0, d3 = 0;
         for (size_t i = 0; okA && okB && i < (size_t)w * h * 4; i++) {
             uint32_t d = a[i] > b[i] ? a[i] - b[i] : b[i] - a[i];
-            if (d) { diff++; if (d > maxd) { maxd = d; } }
+            if (d) {
+                diff++;
+                if (d > maxd) { maxd = d; }
+                if (d == 1) { d1++; } else if (d == 2) { d2++; } else { d3++; }
+            }
         }
-        printf("abtest %ux%u: %u of %u channels differ, max %u%s\n", w, h, diff, w * h * 4, maxd, (okA && okB) ? "" : " (read failed)");
-        fflush(stdout);
+        char line[200];
+        snprintf(line, sizeof(line), "abtest %d %ux%u: %u of %u channels differ (by 1: %u, 2: %u, more: %u), max %u%s",
+                 mode, w, h, diff, w * h * 4, d1, d2, d3, maxd, (okA && okB) ? "" : " (read failed)");
+        perf_log_line(line);
+        // SM64_AB_DUMP / debug.sm64.abdump N: the Nth tested frame's two pictures to abtest_old.rgba and
+        // abtest_new.rgba in the user folder (raw RGBA, bottom row first)
+        static int sTested = 0;
+        if (++sTested == perf_read_setting("SM64_AB_DUMP", "debug.sm64.abdump", 0)) {
+            const char *names[2] = { "abtest_old.rgba", "abtest_new.rgba" };
+            uint8_t *bufs[2] = { a, b };
+            for (int i = 0; i < 2; i++) {
+                FILE *f = fopen(fs_get_write_path(names[i]), "wb");
+                if (f) { fwrite(bufs[i], 1, (size_t)w * h * 4, f); fclose(f); }
+            }
+            perf_log_line("abtest: pictures written");
+        }
     }
     gGfxLegacy = legacy;
+    gPerfExperimentOff = expOff;
     free(a);
     free(b);
 }
 
 void gfx_display_frame(void) {
+    if (gfx_rthread_active()) {
+        if (!dropped_frame) { gfx_rapi->finish_render(); }
+        gfx_rthread_present();
+        return;
+    }
     gfx_wapi->swap_buffers_begin();
     if (!dropped_frame) {
         gfx_rapi->finish_render();
@@ -2231,6 +2462,11 @@ void gfx_end_frame(void) {
 }
 
 void gfx_shutdown(void) {
+    if (gfx_rthread_active()) {
+        extern struct GfxRenderingAPI gfx_opengl_api;
+        gfx_rthread_stop();
+        gfx_rapi = &gfx_opengl_api;
+    }
     if (gfx_rapi) {
         if (gfx_rapi->shutdown) gfx_rapi->shutdown();
         gfx_rapi = NULL;
@@ -2549,6 +2785,15 @@ void gfx_pc_precomp_shader(uint32_t rgb1, uint32_t alpha1, uint32_t rgb2, uint32
     cm->spec = 1; // what gfx_sp_tri1 asks for (bilinear-filtered textures)
     cm->three_point = configFiltering == 2;
 
+    gfx_lookup_or_create_color_combiner(cm);
+}
+
+void gfx_pc_precomp_combiner(const uint8_t values[16], uint32_t flags) {
+    struct CombineMode* cm = &rdp.combine_mode;
+    memset(cm, 0, sizeof(*cm));
+    memcpy(cm->all_values, values, sizeof(cm->all_values));
+    cm->flags = flags;
+    if (configFiltering != 2) { cm->three_point = 0; }
     gfx_lookup_or_create_color_combiner(cm);
 }
 

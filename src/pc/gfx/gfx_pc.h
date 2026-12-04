@@ -1,6 +1,8 @@
 #ifndef GFX_PC_H
 #define GFX_PC_H
 
+#include <stdbool.h>
+#include <stddef.h>
 #include "types.h"
 #include "pc/gfx/gfx.h"
 
@@ -45,6 +47,13 @@ void gfx_display_frame(void);
 void gfx_end_frame(void);
 void gfx_shutdown(void);
 void gfx_pc_precomp_shader(uint32_t rgb1, uint32_t alpha1, uint32_t rgb2, uint32_t alpha2, uint32_t flags);
+// A CombineMode as gfx_sp_tri1 makes it (values: all_values; flags with spec and, as met with 3-point
+// filtering, three_point, cleared here for the other filter settings)
+void gfx_pc_precomp_combiner(const uint8_t values[16], uint32_t flags);
+// Builds (with the render thread: queues) the programs known to be needed: up to maxItems more of them
+// (true once all are), or all that are left.
+bool gfx_precomp_step(size_t maxItems);
+void gfx_precomp_programs(void);
 
 #ifdef __cplusplus
 }

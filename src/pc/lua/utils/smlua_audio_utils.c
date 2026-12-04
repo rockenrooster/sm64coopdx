@@ -11,6 +11,7 @@
 #include "pc/utils/misc.h"
 #include "pc/debuglog.h"
 #include "pc/pc_main.h"
+#include "pc/thread_affinity.h"
 #include "pc/fs/fmem.h"
 #include "audio/load.h"
 
@@ -192,6 +193,9 @@ static bool sModAudioShuttingDown = false;
 static void smlua_audio_custom_init(void) {
     sModAudioPool = dynamic_pool_init();
 
+    // The engine starts its audio threads here, on the game thread, the first time a mod loads a
+    // sound: they must not inherit the cores the game thread keeps to.
+    frame_thread_affinity_release();
     ma_result result = ma_engine_init(NULL, &sModAudioEngine);
     if (result != MA_SUCCESS) {
         LOG_ERROR("failed to init Miniaudio: %d", result);

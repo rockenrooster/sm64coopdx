@@ -1,4 +1,5 @@
 #include "thread.h"
+#include "thread_affinity.h"
 
 #include <assert.h>
 #include <string.h>
@@ -46,7 +47,8 @@ int init_thread(struct ThreadHandle *handle, void *(*entry)(void *), void *arg, 
         assert(err == 0);
     }
 
-    // Create our thread.
+    // Create our thread (with all cores to run on, not just the ones the game thread keeps to).
+    frame_thread_affinity_release();
     int ret = pthread_create(&handle->thread, &thattr, entry, arg);
 
     // Destroy the thread attributes, They are no longer needed

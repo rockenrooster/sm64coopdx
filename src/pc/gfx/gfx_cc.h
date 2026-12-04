@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 enum {
     CC_0,
@@ -81,6 +82,7 @@ struct CombineMode {
             uint8_t world_geometry : 1;
             uint8_t three_point    : 1; // textures sampled with the 3-point filter (spec programs)
             uint8_t spec           : 1; // program specialized at compile time (no per-pixel filter/flag branches)
+            uint8_t exp_old        : 1; // perf A/B of a program change (perf_stats.h, bit 1): the old program; never kept
         };
         uint32_t flags;
     };
@@ -113,6 +115,9 @@ bool gfx_cm_uses_second_texture(struct CombineMode* cm);
 void gfx_cc_get_features(struct ColorCombiner* cc, struct CCFeatures *cc_features);
 void gfx_cc_print(struct ColorCombiner *cc);
 void gfx_cc_precomp(void);
+// The start-up list one combiner at a time
+size_t gfx_cc_precomp_count(void);
+void gfx_cc_precomp_item(size_t i);
 uint32_t color_comb_rgb(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint8_t cycle);
 uint32_t color_comb_alpha(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint8_t cycle);
 

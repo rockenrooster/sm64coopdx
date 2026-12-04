@@ -43,6 +43,9 @@
 #endif
 #include "pc/controller/controller_sdl.h"
 #include "pc/controller/controller_bind_mapping.h"
+#include "pc/djui/djui_input.h"
+#include "pc/gfx/gfx_pc.h"
+#include "pc/gfx/gfx_rthread.h"
 #include "pc/utils/misc.h"
 #include "pc/mods/mod_import.h"
 #include "pc/rom_checker.h"
@@ -76,8 +79,23 @@ static void (*m_scroll)(float, float) = NULL;
 
 #define IS_FULLSCREEN() ((SDL_GetWindowFlags(wnd) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0)
 
+// Render thread (gfx_rthread.c): it owns the GL context, and on Android it also pumps the
+// events (SDL's pause / resume saves and restores the context on the pumping thread), so the
+// game thread only takes them off the queue.
+static bool sEventsPumpedElsewhere = false;
+static int sMaxMsaa = -1;
+
+void gfx_sdl_set_events_pumped_elsewhere(bool elsewhere) { sEventsPumpedElsewhere = elsewhere; }
+void gfx_sdl_gl_make_current(bool current) { SDL_GL_MakeCurrent(wnd, current ? ctx : NULL); }
+void gfx_sdl_gl_swap(void) { SDL_GL_SwapWindow(wnd); }
+void gfx_sdl_gl_set_swap_interval(int interval) { SDL_GL_SetSwapInterval(interval); }
+
 static inline void gfx_sdl_set_vsync(const bool enabled) {
-    SDL_GL_SetSwapInterval(enabled);
+    if (gfx_rthread_active()) {
+        gfx_rthread_set_swap_interval(enabled);
+    } else {
+        SDL_GL_SetSwapInterval(enabled);
+    }
 }
 
 static void gfx_sdl_set_fullscreen(void) {
@@ -116,7 +134,7 @@ static void gfx_sdl_reset_dimension_and_pos(void) {
     SDL_SetWindowSize(wnd, configWindow.w, configWindow.h);
     SDL_SetWindowPosition(wnd, xpos, ypos);
     // in case vsync changed
-    gfx_sdl_set_vsync(configWindow.vsync);
+    gfx_sdl_set_vsync(config_vsync_effective());
 }
 
 static void gfx_sdl_init(const char *window_title) {
@@ -163,7 +181,12 @@ static void gfx_sdl_init(const char *window_title) {
     );
     ctx = SDL_GL_CreateContext(wnd);
 
-    gfx_sdl_set_vsync(configWindow.vsync);
+    gfx_sdl_set_vsync(config_vsync_effective());
+
+    // GL query: answered here, while the context is current on this thread
+    int maxSamples = 0;
+    glGetIntegerv(GL_MAX_SAMPLES, &maxSamples);
+    sMaxMsaa = maxSamples > 16 ? 16 : maxSamples;
 
     gfx_sdl_set_fullscreen();
     if (configWindow.fullscreen) {
@@ -292,9 +315,30 @@ static void gfx_sdl_fingerup(SDL_TouchFingerEvent sdl_event) {
 }
 #endif
 
+// forwards primary mouse button presses/moves to DJUI as events, so quick clicks are never missed
+static void gfx_sdl_on_mouse_event(enum DjuiPointerType type, Uint32 which, s32 x, s32 y) {
+    enum DjuiInputDevice device = DJUI_INPUT_MOUSE;
+    if (which == SDL_TOUCH_MOUSEID) {
+#ifdef TOUCH_CONTROLS
+        // fingers already arrive through the touchscreen controller
+        return;
+#else
+        device = DJUI_INPUT_TOUCH;
+#endif
+    }
+    djui_input_pointer_event(type, device, 0, (f32)x - (f32)gfx_current_dimensions.x_adjust_4by3, (f32)y);
+}
+
+static inline bool gfx_sdl_next_event(SDL_Event *event) {
+    if (sEventsPumpedElsewhere) {
+        return SDL_PeepEvents(event, 1, SDL_GETEVENT, SDL_FIRSTEVENT, SDL_LASTEVENT) > 0;
+    }
+    return SDL_PollEvent(event);
+}
+
 static void gfx_sdl_handle_events(void) {
     SDL_Event event;
-    while (SDL_PollEvent(&event)) {
+    while (gfx_sdl_next_event(&event)) {
         switch (event.type) {
             case SDL_TEXTINPUT:
                 kb_text_input(event.text.text);
@@ -321,6 +365,21 @@ static void gfx_sdl_handle_events(void) {
 #endif
             case SDL_MOUSEWHEEL:
                 gfx_sdl_onscroll(event.wheel.preciseX, event.wheel.preciseY);
+                break;
+            case SDL_MOUSEBUTTONDOWN:
+                if (event.button.button == SDL_BUTTON_LEFT) {
+                    gfx_sdl_on_mouse_event(DJUI_POINTER_DOWN, event.button.which, event.button.x, event.button.y);
+                } else if (event.button.button == SDL_BUTTON_X1 && event.button.which != SDL_TOUCH_MOUSEID) {
+                    djui_input_request_back();
+                }
+                break;
+            case SDL_MOUSEBUTTONUP:
+                if (event.button.button == SDL_BUTTON_LEFT) {
+                    gfx_sdl_on_mouse_event(DJUI_POINTER_UP, event.button.which, event.button.x, event.button.y);
+                }
+                break;
+            case SDL_MOUSEMOTION:
+                gfx_sdl_on_mouse_event(DJUI_POINTER_MOVE, event.motion.which, event.motion.x, event.motion.y);
                 break;
             case SDL_WINDOWEVENT:
                 if (!IS_FULLSCREEN()) {
@@ -395,10 +454,7 @@ static void gfx_sdl_delay(u32 ms) {
 }
 
 static int gfx_sdl_get_max_msaa(void) {
-    int maxSamples = 0;
-    glGetIntegerv(GL_MAX_SAMPLES, &maxSamples);
-    if (maxSamples > 16) { maxSamples = 16; }
-    return maxSamples;
+    return sMaxMsaa < 0 ? 0 : sMaxMsaa;
 }
 
 static void gfx_sdl_set_window_title(const char* title) {

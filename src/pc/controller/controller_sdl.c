@@ -101,7 +101,16 @@ static void controller_sdl_bind(void) {
     controller_add_binds(R_JPAD,       configKeyDRight);
 }
 
-static void controller_sdl_init(void) {
+// The SDL subsystems the controllers need (the hints first: SDL reads them as it starts these). On
+// Android this lists the input devices through Java: 60 ms on a Moto One 5G Ace, 7 ms on a Galaxy Tab.
+// Start-up calls it as soon as the loading thread runs (pc_main.c), so that it overlaps the loading
+// instead of delaying the first game frame; controller_sdl_init then finds it done.
+bool controller_sdl_init_subsystems(void) {
+    static bool sDone = false;
+    static bool sOk = false;
+    if (sDone) { return sOk; }
+    sDone = true;
+
     // Allows extended reports on PS4 and PS5 controllers
     if (configExtendedReports) {
         SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS4_RUMBLE, "1");
@@ -120,7 +129,7 @@ static void controller_sdl_init(void) {
 
     if (SDL_Init(SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0) {
         fprintf(stderr, "SDL init error: %s\n", SDL_GetError());
-        return;
+        return false;
     }
 
 #if defined(_WIN32)
@@ -129,6 +138,12 @@ static void controller_sdl_init(void) {
 #endif
 
     haptics_enabled = (SDL_InitSubSystem(SDL_INIT_HAPTIC) == 0);
+    sOk = true;
+    return true;
+}
+
+static void controller_sdl_init(void) {
+    if (!controller_sdl_init_subsystems()) { return; }
 
     // try loading an external gamecontroller mapping file
     uint64_t gcsize = 0;

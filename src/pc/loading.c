@@ -13,6 +13,7 @@
 extern ALIGNED8 u8 texture_coopdx_logo[];
 
 struct LoadingSegment gCurrLoadingSegment = { "", 0 };
+void (*gLoadingFrameHook)(void) = NULL;
 
 struct LoadingScreen {
     struct DjuiBase base;
@@ -178,6 +179,7 @@ void render_loading_screen(void) {
     // loading screen loop
     while (!gGameInited) {
         gWindowApi->main_loop(loading_screen_produce_one_frame);
+        if (gLoadingFrameHook) { gLoadingFrameHook(); }
     }
 
     int err = join_thread(&gLoadingThread);

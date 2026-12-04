@@ -25,11 +25,13 @@
 #include "rom_checker.h"
 #include "pc_main.h"
 #include "loading.h"
+#include "gfx/gfx_pc.h"
 #include "cliopts.h"
 #include "configfile.h"
 #include "thread.h"
 #include "controller/controller_api.h"
 #include "controller/controller_keyboard.h"
+#include "controller/controller_sdl.h"
 #ifdef TOUCH_CONTROLS
 #include "controller/controller_touchscreen.h"
 #endif
@@ -55,11 +57,13 @@
 #include "pc/djui/djui_fps_display.h"
 #include "pc/djui/djui_lua_profiler.h"
 #include "pc/debuglog.h"
+#include "pc/gfx/gfx_rthread.h"
 #include "pc/utils/misc.h"
 #include "pc/mods/mods.h"
 
 #include "debug_context.h"
 #include "perf_stats.h"
+#include "thread_affinity.h"
 #include "menu/intro_geo.h"
 
 #include "gfx_dimensions.h"
@@ -93,9 +97,9 @@ s8 gShowDebugText;
 s32 gRumblePakPfs;
 u32 gNumVblanks = 0;
 
-static bool gGfxAbTest = false;
+static int gGfxAbTest = 0; // pixel A/B (gfx_ab_test_frame): 1 the legacy renderer paths, 2 perf experiment bit 1
 extern bool gGfxLegacy;
-extern void gfx_ab_test_frame(Gfx *commands);
+extern void gfx_ab_test_frame(Gfx *commands, int mode);
 
 u8 gRenderingInterpolated = 0;
 f32 gRenderingDelta = 0;
@@ -269,6 +273,45 @@ static void select_graphics_backend(void) {
     }
 }
 
+// Frames paced by the display (vsync). Each frame then stays on screen for one refresh, whenever it
+// was drawn, so each one has to show the game one refresh period after the frame before. This clock
+// gives that game time: it steps by the measured refresh period and follows the times the frames
+// were handed over (their present returning) only slowly. Reading the wall clock as a frame is
+// begun, which is right without vsync pacing, shows the first frame after a game tick late by that
+// tick's own run time, every tick, and passes on every late wake-up of this thread: motion in
+// uneven steps at an even frame rate.
+// SM64_SHOW_CLOCK / debug.sm64.showclock 0 goes back to the wall clock, to compare.
+static bool sShowClockOn = true;
+static f64 sShowNext = 0;       // the game time the next frame shows
+static f64 sShowPeriod = 0;     // the refresh period, as measured
+static f64 sHandOverTime = 0;   // when the last frame was handed over
+static bool sShowPaced = false; // the frame before was paced by the display
+
+// A frame was handed over at `now`: sets the game time of the next one.
+static void show_clock_step(f64 now, u32 displayRefreshRate) {
+    const f64 nominal = 1.0 / (f64) MAX(displayRefreshRate, 20);
+    if (sShowPeriod <= 0) { sShowPeriod = nominal; }
+    f64 gap = now - sHandOverTime;
+    f64 predicted = sShowNext + sShowPeriod;
+    f64 err = now - predicted; // this hand-over against the clock
+    if (gap < 0 || gap > 0.25 || fabs(err) > 4 * sShowPeriod) {
+        sShowNext = now; // lost track (a pause, a level load): from the wall clock again
+        return;
+    }
+    if (err > 1.25 * sShowPeriod) {
+        // later than the frames already queued for the display cover: refreshes went by without a
+        // new frame, and their time is skipped (a late frame within that margin is shown on time)
+        f64 skipped = floor(err / sShowPeriod) * sShowPeriod;
+        predicted += skipped;
+        err -= skipped;
+    }
+    sShowNext = predicted + 0.1 * err;
+    sShowPeriod = MIN(MAX(sShowPeriod + 0.005 * err, 0.3 * nominal), 3.0 * nominal);
+    // never more than a refresh ahead of the wall clock: a present that does not wait for the display
+    // (vsync refused, window hidden) must not let the game run faster
+    if (sShowNext > now + sShowPeriod) { sShowNext = now + sShowPeriod; }
+}
+
 void produce_interpolation_frames_and_delay(void) {
     u32 refreshRate = get_target_refresh_rate();
 
@@ -276,16 +319,20 @@ void produce_interpolation_frames_and_delay(void) {
 
     u32 displayRefreshRate = get_display_refresh_rate();
     bool shouldDelay = configFramerateMode != RRM_UNLIMITED;
-    if (configWindow.vsync && displayRefreshRate <= refreshRate) {
+    bool byDisplay = config_vsync_effective() && displayRefreshRate <= refreshRate;
+    if (byDisplay) {
         shouldDelay = false;
         refreshRate = displayRefreshRate;
     }
+    bool vsyncPaced = byDisplay && sShowClockOn; // frames timed by the display's clock (above)
 
     f64 targetTime = sFrameTimeStart + sFrameTime;
     s32 numFramesToDraw = get_num_frames_to_draw(sFrameTimeStart, refreshRate);
 
     f64 curTime = clock_elapsed_f64();
     f64 loopStartTime = curTime;
+    if (vsyncPaced && (!sShowPaced || curTime - sHandOverTime > 0.25)) { sShowNext = curTime; }
+    sShowPaced = vsyncPaced;
     f64 expectedTime = 0;
     u16 framesDrawn = 0;
     const f64 interpFrameTime = sFrameTime / (f64) numFramesToDraw;
@@ -297,16 +344,25 @@ void produce_interpolation_frames_and_delay(void) {
         curTime = clock_elapsed_f64();
         ++framesDrawn;
 
-        // when we know how many frames to draw, use a precise delta
-        f64 idealTime = shouldDelay ? (sFrameTimeStart + interpFrameTime * framesDrawn) : curTime;
+        // when we know how many frames to draw, use a precise delta; with vsync, the display's clock
+        f64 idealTime = vsyncPaced ? sShowNext : shouldDelay ? (sFrameTimeStart + interpFrameTime * framesDrawn) : curTime;
         f32 delta = clamp((idealTime - sFrameTimeStart) / sFrameTime, 0.f, 1.f);
-        gFramePercentage = clamp((curTime - sFrameTimeStart) / sFrameTime, 0.f, 1.f);
+        gFramePercentage = vsyncPaced ? delta : clamp((curTime - sFrameTimeStart) / sFrameTime, 0.f, 1.f);
         gRenderingDelta = delta;
+        if (gPerfStats) {
+            // the game time this frame shows, against the frame before
+            static f64 sShownTime = 0;
+            f64 shownTime = sFrameTimeStart + (f64)delta * sFrameTime;
+            if (sShownTime > 0 && shownTime >= sShownTime && shownTime - sShownTime < 1.0) {
+                perf_stats_add(PERF_STEP, (uint64_t)((shownTime - sShownTime) * 1e9));
+            }
+            sShownTime = shownTime;
+        }
 
         gfx_start_frame();
         uint64_t perfT0 = gPerfStats ? perf_now_ns() : 0;
         if (!gSkipInterpolationTitleScreen) { patch_interpolations(delta); }
-        if (gGfxAbTest && gGameInited && (sDrawnFrames % 60) == 30) { gfx_ab_test_frame((Gfx *)gGfxSPTask->task.t.data_ptr); }
+        if (gGfxAbTest && gGameInited && (sDrawnFrames % 60) == 30) { gfx_ab_test_frame((Gfx *)gGfxSPTask->task.t.data_ptr, gGfxAbTest); }
         uint64_t perfT1 = gPerfStats ? perf_now_ns() : 0;
         send_display_list(gGfxSPTask);
         uint64_t perfT2 = gPerfStats ? perf_now_ns() : 0;
@@ -329,12 +385,18 @@ void produce_interpolation_frames_and_delay(void) {
             f64 delay = (expectedTime - elapsedTime);
             if (delay > 0.0) {
                 precise_delay_f64(delay);
+                gfx_rthread_frame_begin();
             }
         }
 
         sDrawnFrames++;
         if (shouldDelay) { numFramesToDraw--; }
-    } while ((curTime = clock_elapsed_f64()) < targetTime && numFramesToDraw > 0);
+
+        curTime = clock_elapsed_f64();
+        if (vsyncPaced) { show_clock_step(curTime, displayRefreshRate); }
+        sHandOverTime = curTime;
+        // with vsync: until the next frame belongs to the next game tick
+    } while (vsyncPaced ? (sShowNext < targetTime) : (curTime < targetTime && numFramesToDraw > 0));
 
     // compute and update the frame rate every second
     if ((curTime = clock_elapsed_f64()) >= sFpsTimeLast + 1.0) {
@@ -342,8 +404,9 @@ void produce_interpolation_frames_and_delay(void) {
     }
 
     // advance frame start time
-    if (curTime > sFrameTimeStart + 2 * sFrameTime) {
-        sFrameTimeStart = curTime;
+    f64 nextTime = vsyncPaced ? sShowNext : curTime;
+    if (nextTime > sFrameTimeStart + 2 * sFrameTime) {
+        sFrameTimeStart = nextTime;
     } else {
         sFrameTimeStart += sFrameTime;
     }
@@ -411,6 +474,8 @@ void *audio_thread(UNUSED void *arg) {
 }
 
 void produce_one_frame(void) {
+    frame_thread_affinity_apply(FRAME_THREAD_GAME);
+
     PERF_CTX_EXTENT(PERF_NETWORK, CTX_NETWORK, network_update);
 
     CTX_EXTENT(CTX_INTERP, patch_interpolations_before);
@@ -498,6 +563,21 @@ void game_exit(void) {
     exit(0);
 }
 
+// Start-up work that runs alongside the loading (the loading thread has started), after each loading
+// screen frame from the first on so that none of it holds that frame back: after the first, the
+// controllers' SDL subsystems (60 ms on a Moto One 5G Ace; at the end of the loading it delayed the first
+// game frame); after each, a few of the programs known to be needed (built by the render thread).
+// SM64_CTRL_EARLY / debug.sm64.ctrlearly 0: controllers at the end of the loading, as before (A/B)
+#define STARTUP_PROGRAMS_PER_FRAME 8
+static void startup_alongside_loading(void) {
+    static bool sFirst = true;
+    if (sFirst) {
+        sFirst = false;
+        if (perf_read_setting("SM64_CTRL_EARLY", "debug.sm64.ctrlearly", 1)) { controller_sdl_init_subsystems(); }
+    }
+    gfx_precomp_step(STARTUP_PROGRAMS_PER_FRAME);
+}
+
 void* main_game_init(UNUSED void* dummy) {
     // load language
     if (!djui_language_init(configLanguage)) { snprintf(configLanguage, MAX_CONFIG_STRING, "%s", ""); }
@@ -555,7 +635,7 @@ int main(int argc, char *argv[]) {
     if (!parse_cli_opts(argc, argv)) { return 0; }
 
     perf_stats_init();
-    gGfxAbTest = getenv("SM64_AB") && getenv("SM64_AB")[0] == '1';
+    gGfxAbTest = perf_read_setting("SM64_AB", "debug.sm64.abtest", 0);
     gGfxLegacy = getenv("SM64_GFX_LEGACY") && getenv("SM64_GFX_LEGACY")[0] == '1';
 
 #ifdef TARGET_ANDROID
@@ -608,6 +688,9 @@ int main(int argc, char *argv[]) {
 
     legacy_folder_handler();
 
+    frame_thread_affinity_init();
+    sShowClockOn = perf_read_setting("SM64_SHOW_CLOCK", "debug.sm64.showclock", 1) != 0;
+
     select_graphics_backend();
 
     // create the window almost straight away
@@ -635,6 +718,7 @@ int main(int argc, char *argv[]) {
     bool threadSuccess = false;
     if (!gCLIOpts.hideLoadingScreen && !gCLIOpts.headless) {
         if (init_thread_handle(&gLoadingThread, main_game_init, NULL, NULL, 0) == 0) {
+            gLoadingFrameHook = startup_alongside_loading;
             render_loading_screen(); // render the loading screen while the game is setup
             threadSuccess = true;
             destroy_mutex(&gLoadingThread);
@@ -644,19 +728,32 @@ int main(int argc, char *argv[]) {
         main_game_init(NULL); // failsafe incase threading doesn't work
     }
 
-    // initialize sm64 data and controllers
+    // perf log: what the end of start-up spends, step by step (the first game frame waits for all of it)
+    uint64_t bootT = gPerfStats ? perf_now_ns() : 0;
+    char bootLine[256];
+    int bootLen = 0;
+#define BOOT_STEP(_name) if (gPerfStats) { uint64_t _n = perf_now_ns(); \
+        bootLen += snprintf(bootLine + bootLen, sizeof(bootLine) - bootLen, " %s %.1f", _name, (_n - bootT) / 1e6); bootT = _n; }
+
+    // initialize sm64 data and controllers (the programs: those the loading screen did not get to)
+    gfx_precomp_programs();
     thread5_game_loop(NULL);
+    BOOT_STEP("game-init");
 
     // Initialize the audio thread if possible.
     // init_thread_handle(&gAudioThread, audio_thread, NULL, NULL, 0);
 
     loading_screen_reset();
+    BOOT_STEP("loading-reset");
 
     // initialize djui
     djui_init();
+    BOOT_STEP("djui");
     djui_unicode_init();
+    BOOT_STEP("unicode");
     djui_init_late();
     djui_console_message_dequeue();
+    BOOT_STEP("djui-late");
 
     show_update_popup();
 
@@ -692,6 +789,14 @@ int main(int argc, char *argv[]) {
     } else {
         network_init(NT_NONE, false);
     }
+    BOOT_STEP("network");
+    if (gPerfStats) {
+        char l[300];
+        snprintf(l, sizeof(l), "start-up steps (ms):%s", bootLine);
+        perf_log_line(l);
+        perf_stats_main_loop_start();
+    }
+#undef BOOT_STEP
 
     // main loop
     while (true) {

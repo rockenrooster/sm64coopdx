@@ -8,6 +8,7 @@
 #include "pc/djui/djui_popup.h"
 #include "pc/mods/mods.h"
 #include "pc/utils/misc.h"
+#include "pc/thread_affinity.h"
 #include "pc/debuglog.h"
 #ifdef DISCORD_SDK
 #include "pc/discord/discord.h"
@@ -305,6 +306,8 @@ static CoopNetRc coopnet_initialize(void) {
     char* endptr = NULL;
     uint64_t destId = strtoull(configDestId, &endptr, 10);
 
+    // The library starts its threads from here: with all cores, not just the game thread's.
+    frame_thread_affinity_release();
     CoopNetRc rc = coopnet_begin(configCoopNetIp, configCoopNetPort, configPlayerName, destId);
     if (rc == COOPNET_FAILED) {
         djui_popup_create(DLANG(NOTIF, COOPNET_CONNECTION_FAILED), 2);

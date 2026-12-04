@@ -62,6 +62,19 @@ extern bool         configShowFPS;
 extern bool         configShowPing;
 extern enum RefreshRateMode configFramerateMode;
 extern unsigned int configFrameLimit;
+
+// Whether the frames are paced by the display's refresh (swap interval 1) and not by the frame limiter.
+// On Android the compositor shows whole frames at each refresh whether or not the game waits for it:
+// there is no tearing to trade. So with VSync off, a frame rate capped at the display's (the automatic
+// mode) only lets the limiter's clock drift against the display's, and one frame is shown twice every
+// few seconds (a 60.0 fps cap on a 60.46 Hz panel: every 2 s). There the automatic mode is always
+// paced by the display.
+static inline bool config_vsync_effective(void) {
+#ifdef __ANDROID__
+    if (configFramerateMode == RRM_AUTO) { return true; }
+#endif
+    return configWindow.vsync;
+}
 extern unsigned int configInterpolationMode;
 extern unsigned int configDrawDistance;
 // sound settings
@@ -179,6 +192,7 @@ extern bool         configDjuiThemeCenter;
 extern bool         configDjuiThemeGradients;
 extern unsigned int configDjuiThemeFont;
 extern unsigned int configDjuiScale;
+extern unsigned int configDjuiTouchLayout;
 // other
 extern unsigned int configRulesVersion;
 extern bool         configHideSocketWarning;

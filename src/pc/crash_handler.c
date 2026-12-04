@@ -23,6 +23,7 @@ char gLastRemoteBhv[256] = "";
 #include "pc/djui/djui_unicode.h"
 #include "pc/network/network.h"
 #include "pc/gfx/gfx_rendering_api.h"
+#include "pc/gfx/gfx_rthread.h"
 #include "pc/mods/mods.h"
 #include "pc/debuglog.h"
 #include "pc/pc_main.h"
@@ -705,6 +706,9 @@ static void crash_handler(const int signalNum, siginfo_t *info, UNUSED ucontext_
             SDL_PauseAudioDevice(device, 0);
         }
     }
+
+    // The crash screen is drawn from this thread: take the GL context from the render thread
+    gfx_rthread_on_crash();
 
     // In case the game crashed before the game window opened
     if (!gGfxInited) {

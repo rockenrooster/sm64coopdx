@@ -20,6 +20,7 @@ static void djui_panel_display_apply(UNUSED struct DjuiBase* caller) {
 }
 
 static void djui_panel_display_framerate_mode_change(UNUSED struct DjuiBase* caller) {
+    configWindow.settings_changed = true; // the mode decides the swap interval too (config_vsync_effective)
     djui_base_set_enabled(&sFrameLimitInput->base, configFramerateMode == RRM_MANUAL);
     djui_base_set_enabled(&sInterpolationSelectionBox->base, (configFrameLimit > 30 || configFramerateMode != RRM_MANUAL));
 }
@@ -85,7 +86,7 @@ void djui_panel_display_create(struct DjuiBase* caller) {
         char* framerateModeChoices[3] = { DLANG(DISPLAY, AUTO), DLANG(DISPLAY, MANUAL), DLANG(DISPLAY, UNCAPPED) };
         djui_selectionbox_create(body, DLANG(DISPLAY, FRAMERATE_MODE), framerateModeChoices, 3, &configFramerateMode, djui_panel_display_framerate_mode_change);
 
-        struct DjuiRect* rect1 = djui_rect_container_create(body, 32);
+        struct DjuiRect* rect1 = djui_rect_container_create(body, DJUI_ROW_HEIGHT);
         {
             if (configFrameLimit < 30) { configFrameLimit = 30; }
             if (configFrameLimit > 3000) { configFrameLimit = 3000; }
@@ -93,12 +94,13 @@ void djui_panel_display_create(struct DjuiBase* caller) {
             djui_base_set_size_type(&text1->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
             djui_base_set_color(&text1->base, 220, 220, 220, 255);
             djui_base_set_size(&text1->base, 0.585f, 64);
+            djui_base_set_location(&text1->base, 0, DJUI_ROW_LABEL_OFFSET);
             djui_base_set_alignment(&text1->base, DJUI_HALIGN_LEFT, DJUI_VALIGN_TOP);
             djui_text_set_drop_shadow(text1, 64, 64, 64, 100);
 
             struct DjuiInputbox* inputbox1 = djui_inputbox_create(&rect1->base, 32);
             djui_base_set_size_type(&inputbox1->base, DJUI_SVT_RELATIVE, DJUI_SVT_ABSOLUTE);
-            djui_base_set_size(&inputbox1->base, 0.45f, 32);
+            djui_base_set_size(&inputbox1->base, 0.45f, DJUI_ROW_HEIGHT);
             djui_base_set_alignment(&inputbox1->base, DJUI_HALIGN_RIGHT, DJUI_VALIGN_TOP);
             char frameLimitString[32] = { 0 };
             snprintf(frameLimitString, 32, "%d", configFrameLimit);

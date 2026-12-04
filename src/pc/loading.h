@@ -23,6 +23,9 @@ extern struct ThreadHandle gLoadingThread;
 void loading_screen_set_segment_text(const char* text);
 void loading_screen_reset_progress_bar(void);
 void render_loading_screen(void);
+// Called by render_loading_screen() after each frame of the loading screen: start-up work that runs
+// alongside the loading (before the first frame it would hold that frame back). NULL: none.
+extern void (*gLoadingFrameHook)(void);
 void loading_screen_reset(void);
 void render_rom_setup_screen(void);
 

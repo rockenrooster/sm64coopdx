@@ -16,6 +16,7 @@
 #include "pc/lua/smlua_hooks.h"
 #include "pc/utils/misc.h"
 #include "pc/debuglog.h"
+#include "pc/perf_stats.h"
 #include "skybox.h"
 #include "first_person_cam.h"
 #include "course_table.h"
@@ -233,26 +234,46 @@ static struct GraphNodeCamera* sCameraNode = NULL;
 static struct GrowingArray* sShadowInterp = NULL;
 struct ShadowInterp* gShadowInterpCurrent = NULL;
 
+// One per matrix of the tick's display list, in display list order, in one block of memory: every
+// rendered frame goes through them in that order (patch_mtx_interpolated) and the renderer then
+// loads each `interp` in the same order, so both read the memory as a stream. (Allocated one by one
+// they lay scattered: a cache miss per matrix in both places, a tenth of the game thread's time on
+// a phone's slow cores.) The fields a frame after the tick's first one uses come first.
 struct MtxInterp {
     Gfx *pos;
-    Mtx *mtx;
-    Mtx *mtxPrev;
-    void *displayList;
-    Mtx interp;
     u8 usingCamSpace;
     // Computed by the first frame of the tick, reused by the others (they only differ in delta):
     u8 prepared;
     u8 accurate;
-    u8 same;     // a and b match: nothing to interpolate
-    Mtx a, b;    // the prev / current matrices the frames interpolate between
-    f32 prep[26];// their decompositions (accurate interpolation)
+    u8 same;      // a and b match: nothing to interpolate
+    Mtx interp;   // the frame's matrix: what the display list loads
+    Mtx b;        // the current matrix
+    f32 prep[26]; // the decompositions of a and b (accurate interpolation)
+    Mtx a;        // the previous matrix
+    Mtx *mtx;
+    Mtx *mtxPrev;
 };
 
 extern void delta_interpolate_mtx_prepare(f32 prep[26], Mtx* a, Mtx* b);
 extern void delta_interpolate_mtx_prepared(Mtx* out, const f32 prep[26], f32 delta);
 extern bool delta_interpolate_mtx_is_accurate(void);
 
-static struct GrowingArray* sMtxTbl = NULL;
+static struct MtxInterp *sMtxTbl = NULL;
+static u32 sMtxCount = 0;
+static u32 sMtxCapacity = 0;
+
+// The next entry of the tick. The table only moves here, while the tick's display list is built:
+// the display list gets its pointers into it afterwards, from each frame's patch_mtx_interpolated.
+static struct MtxInterp *mtx_interp_alloc(void) {
+    if (sMtxCount >= sMtxCapacity) {
+        u32 capacity = sMtxCapacity ? sMtxCapacity * 2 : 1024;
+        struct MtxInterp *tbl = realloc(sMtxTbl, capacity * sizeof(struct MtxInterp));
+        if (!tbl) { sys_fatal("Cannot allocate matrix buffer for interpolation"); }
+        sMtxTbl = tbl;
+        sMtxCapacity = capacity;
+    }
+    return &sMtxTbl[sMtxCount++];
+}
 
 struct Object* gCurGraphNodeProcessingObject = NULL;
 struct MarioState* gCurGraphNodeMarioState = NULL;
@@ -264,13 +285,7 @@ f32 gOverrideFar = 0;
 static void init_mtx(void) {
 
     // matrices
-    if (!sMtxTbl) {
-        sMtxTbl = growing_array_init(NULL, 1024, malloc, free);
-        if (!sMtxTbl) {
-            sys_fatal("Cannot allocate matrix buffer for interpolation");
-        }
-    }
-    sMtxTbl->count = 0;
+    sMtxCount = 0;
 
     // shadows
     if (!sShadowInterp) {
@@ -284,7 +299,9 @@ static void init_mtx(void) {
 }
 
 static void reset_mtx(void) {
-    growing_array_free(&sMtxTbl);
+    free(sMtxTbl);
+    sMtxTbl = NULL;
+    sMtxCapacity = 0;
     growing_array_free(&sShadowInterp);
     init_mtx();
 }
@@ -323,7 +340,8 @@ static bool mtx_nearly_equal(const Mtx *a, const Mtx *b) {
     return true;
 }
 
-// Test (SM64_INTERP_CHECK=1, PC): compare every interpolated matrix with the uncached path.
+// Test (SM64_INTERP_CHECK=1, on Android `setprop debug.sm64.interpcheck 1`): compare every
+// interpolated matrix with the uncached path; a line to the perf log every 300 frames.
 static s8 sInterpCheck = -1;
 static f32 sInterpCheckMax = 0;
 static u32 sInterpCheckSame = 0, sInterpCheckCount = 0, sInterpCheckFrames = 0;
@@ -340,10 +358,11 @@ static void interp_check(struct MtxInterp *interp, f32 delta) {
 }
 
 void patch_mtx_interpolated(f32 delta) {
-    if (sInterpCheck < 0) { sInterpCheck = getenv("SM64_INTERP_CHECK") != NULL; }
+    if (sInterpCheck < 0) { sInterpCheck = perf_read_setting("SM64_INTERP_CHECK", "debug.sm64.interpcheck", 0) != 0; }
     if (sInterpCheck && ++sInterpCheckFrames % 300 == 0) {
-        printf("interpcheck: %u matrices, %u static, max rel diff %g\n", sInterpCheckCount, sInterpCheckSame, sInterpCheckMax);
-        fflush(stdout);
+        char line[128];
+        snprintf(line, sizeof(line), "interpcheck: %u matrices, %u static, max rel diff %g", sInterpCheckCount, sInterpCheckSame, sInterpCheckMax);
+        perf_log_line(line);
         sInterpCheckMax = 0;
         sInterpCheckSame = sInterpCheckCount = 0;
     }
@@ -416,7 +435,7 @@ void patch_mtx_interpolated(f32 delta) {
     // technically this is improper use of mtxf functions, but coop doesn't target N64
     Mtx camTranfInv, prevCamTranfInv;
     Mtx camInterp;
-    bool translateCamSpace = (sMtxTbl->count > 0) && sCameraNode && (sCameraNode->matrixPtr != NULL) && (sCameraNode->matrixPtrPrev != NULL);
+    bool translateCamSpace = (sMtxCount > 0) && sCameraNode && (sCameraNode->matrixPtr != NULL) && (sCameraNode->matrixPtrPrev != NULL);
     if (translateCamSpace) {
         // compute inverse camera matrix to transform out of camera space later
         mtxf_inverse(camTranfInv.m, *sCameraNode->matrixPtr);
@@ -430,8 +449,8 @@ void patch_mtx_interpolated(f32 delta) {
         mtxf_to_mtx(&camInterp, camInterp.m);
     }
 
-    for (u32 i = 0; i < sMtxTbl->count; i++) {
-        struct MtxInterp *interp = sMtxTbl->buffer[i];
+    for (u32 i = 0; i < sMtxCount; i++) {
+        struct MtxInterp *interp = &sMtxTbl[i];
         Gfx *pos = interp->pos;
 
         if (!interp->prepared) {
@@ -593,13 +612,12 @@ static void geo_process_master_list_sub(struct GraphNodeMasterList *node) {
             while (currList != NULL) {
                 detect_and_skip_mtx_interpolation(&currList->transform, &currList->transformPrev);
 
-                struct MtxInterp *interp = growing_array_alloc(sMtxTbl, sizeof(struct MtxInterp));
+                struct MtxInterp *interp = mtx_interp_alloc();
                 interp->pos = gDisplayListHead;
                 interp->mtx = currList->transform;
                 interp->mtxPrev = currList->transformPrev;
-                interp->displayList = currList->displayList;
                 interp->usingCamSpace = currList->usingCamSpace;
-                interp->prepared = FALSE;
+                interp->prepared = FALSE; // the first frame's patch_mtx_interpolated fills in the rest
 
                 gSPMatrix(gDisplayListHead++, VIRTUAL_TO_PHYSICAL(currList->transformPrev),
                           G_MTX_MODELVIEW | G_MTX_LOAD | G_MTX_NOPUSH);
@@ -2102,7 +2120,7 @@ static void geo_clear_interp_variables(void) {
     sShadowInterp->count = 0;
     gShadowInterpCurrent = NULL;
 
-    sMtxTbl->count = 0;
+    sMtxCount = 0;
     sCameraNode = NULL;
     gCurGraphNodeProcessingObject = NULL;
     gCurGraphNodeMarioState = NULL;
